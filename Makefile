@@ -387,13 +387,13 @@ SRC     += src/dsmil_hash_indexer.c src/dsmil_dirty_parser.c src/dsmil_model_bri
            src/topology/keystone_topology_index.c src/query/keystone_hybrid_planner.c \
            src/query/keystone_aimem_vector.c \
            src/telemetry/keystone_telemetry_engine.c src/incident/keystone_incident_engine.c \
-           src/federation/keystone_federated_query.c src/federation/keystone_fed_transport.c src/federation/keystone_bootstrap.c src/federation/keystone_manifest.c \
+           src/federation/keystone_federated_query.c src/federation/keystone_fed_transport.c src/federation/keystone_bootstrap.c src/federation/keystone_manifest.c src/federation/keystone_custody.c \
            src/query/keystone_rag_engine.c \
            src/projector/keystone_workflow_projector.c src/projector/keystone_workflow_reader.c
 
 TEST_SRC += tests/test_keystone_fabric.c tests/test_cuda_backend.c tests/test_federation_envelope.c \
             tests/persistence_fuzz/test_persistence_fuzz.c tests/test_federation_transport.c \
-            tests/test_bootstrap.c tests/test_manifest.c \
+            tests/test_bootstrap.c tests/test_manifest.c tests/test_custody_manifest.c \
             tests/test_exact_temporal_index.c tests/test_keystoned_service.c \
             tests/test_directeye_projection.c \
             tests/test_topology_hybrid_planner.c tests/test_telemetry_incident_engine.c \
@@ -402,7 +402,7 @@ TEST_SRC += tests/test_keystone_fabric.c tests/test_cuda_backend.c tests/test_fe
             tests/test_workflow_adversarial_gates.c \
             tests/test_workflow_checkpoint_recovery.c \
             tests/test_aimem_vector.c
-TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_envelope bin/test_persistence_fuzz bin/test_federation_transport bin/test_bootstrap bin/test_manifest \
+TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_envelope bin/test_persistence_fuzz bin/test_federation_transport bin/test_bootstrap bin/test_manifest bin/test_custody_manifest \
             bin/test_exact_temporal_index bin/test_keystoned_service \
             bin/test_directeye_projection \
             bin/test_topology_hybrid_planner bin/test_telemetry_incident_engine \
@@ -571,6 +571,9 @@ bin/test_bootstrap: $(OBJS) $(FORTRAN_OBJ) tests/test_bootstrap.o | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_manifest: $(OBJS) $(FORTRAN_OBJ) tests/test_manifest.o | bin
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+bin/test_custody_manifest: $(OBJS) $(FORTRAN_OBJ) tests/test_custody_manifest.o | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_directeye_projection: $(OBJS) $(FORTRAN_OBJ) tests/test_directeye_projection.o $(DIRECTEYE_QIHSE_TEST_OBJ) | bin

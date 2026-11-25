@@ -65,6 +65,7 @@ KEYSTONE combines focused capabilities behind one native library and modular dae
 | **Trigram content indexing (`tgrep`)** | Inverted 24-bit direct directory text index delivering 100x+ sub-linear candidate rejection with parallel build and standalone CLI (`bin/tgrep`). |
 | **Vector similarity engine** | LSH coarse indexing and SIMD distance kernels for 384-dim float32 embeddings with 8-level graceful fallback. |
 | **Archive-aware processing** | High-throughput streaming and search over `.tar.zst` archives with persistent `.idx.json` sidecars and pipelined ring-buffer decompression. |
+| **Analysis custody records** | Content-addressed `keystone.analysis.custody.v1` evidence binding binary, tool commits, envelope, and output SHA-256 digests (`include/keystone_custody.h`, `python/keystone_qihse_feed/{custody,index}.py`) with MAC-enforced verdict re-anchoring. |
 
 ---
 
