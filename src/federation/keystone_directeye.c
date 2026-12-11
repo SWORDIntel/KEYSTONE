@@ -11,6 +11,14 @@
 #include <qihse_controller.h>
 #endif
 
+/* Stage of the most recent keystone_directeye_consume_once failure on this
+ * thread, for diagnostics; NULL after a successful call. */
+static _Thread_local const char* directeye_last_stage = NULL;
+
+const char* keystone_directeye_last_stage(void) {
+    return directeye_last_stage;
+}
+
 #define DIRECTEYE_MAP_MAGIC 0x4B53444Du /* KSDM */
 #define DIRECTEYE_MAP_VERSION 1u
 #define DIRECTEYE_MAP_MAX_BYTES (256u * 1024u * 1024u)
@@ -435,9 +443,15 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
         !config->trusted_server_pubs || !config->trusted_server_pub_count ||
         !config->qkp_peer_node_id || !*config->qkp_peer_node_id ||
         !config->publication || !config->staging_directory ||
-        config->page_limit == 0u || config->page_limit > 128u) return -1;
+        config->page_limit == 0u || config->page_limit > 128u) {
+        directeye_last_stage = "config";
+        return -1;
+    }
     for (size_t i = 0; i < config->trusted_server_pub_count; i++) {
-        if (!config->trusted_server_pubs[i] || !*config->trusted_server_pubs[i]) return -1;
+        if (!config->trusted_server_pubs[i] || !*config->trusted_server_pubs[i]) {
+            directeye_last_stage = "config";
+            return -1;
+        }
     }
 
     qihse_controller_config_t controller_config;
@@ -451,9 +465,13 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
     controller_config.qkp_trusted_count = config->trusted_server_pub_count;
     controller_config.qkp_node_id = config->qkp_peer_node_id;
     qihse_controller_t* controller = qihse_controller_connect(&controller_config);
-    if (!controller) return -1;
+    if (!controller) {
+        directeye_last_stage = "connect";
+        return -1;
+    }
     if (!qihse_controller_connected(controller)) {
         qihse_controller_destroy(controller);
+        directeye_last_stage = "connect";
         return -1;
     }
 
@@ -473,6 +491,7 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
     const char* read_args[] = {"DIRECTEYE.FEED.READ", after_text, limit_text};
     qihse_ctrl_reply_t* page = qihse_ctrl_call(controller, 3u, read_args);
     if (!page || page->kind != QIHSE_CTRL_ARRAY || page->count < 2u) {
+        directeye_last_stage = "feed";
         qihse_ctrl_reply_free(page);
         qihse_controller_destroy(controller);
         return -1;
@@ -482,6 +501,7 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
         directeye_reply_u64(&page->items[1], &count_u64) != 0 ||
         count_u64 > config->page_limit || page->count != 2u + (size_t)count_u64 * 2u ||
         next_cursor < after_cursor) {
+        directeye_last_stage = "feed-shape";
         qihse_ctrl_reply_free(page);
         qihse_controller_destroy(controller);
         return -1;
@@ -490,6 +510,7 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
     keystone_directeye_decoded_event_t* decoded = calloc(count ? count : 1u, sizeof(*decoded));
     keystone_directeye_event_t* events = calloc(count ? count : 1u, sizeof(*events));
     if (!decoded || !events) {
+        directeye_last_stage = "alloc";
         free(decoded); free(events);
         qihse_ctrl_reply_free(page);
         qihse_controller_destroy(controller);
@@ -513,14 +534,23 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
         prior_event_cursor = event_cursor;
         events[i] = decoded[i].event;
     }
-    int projected = valid ? keystone_directeye_project_page(
+    if (!valid) {
+        directeye_last_stage = "parse";
+        qihse_ctrl_reply_free(page);
+        free(events);
+        free(decoded);
+        qihse_controller_destroy(controller);
+        return -1;
+    }
+    int projected = keystone_directeye_project_page(
         config->publication, config->staging_directory, events, count,
-        next_cursor, config->stable_node_id) : -1;
+        next_cursor, config->stable_node_id);
     qihse_ctrl_reply_free(page);
     free(events);
     free(decoded);
     if (projected != 0) {
         qihse_controller_destroy(controller);
+        directeye_last_stage = "project";
         return -1;
     }
 
@@ -532,11 +562,17 @@ int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* con
     int ack_ok = directeye_reply_u64(ack, &ack_cursor) == 0 && ack_cursor == next_cursor;
     qihse_ctrl_reply_free(ack);
     qihse_controller_destroy(controller);
-    return ack_ok ? 0 : -2;
+    if (!ack_ok) {
+        directeye_last_stage = "ack";
+        return -2;
+    }
+    directeye_last_stage = NULL;
+    return 0;
 }
 #else
 int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* config) {
     (void)config;
+    directeye_last_stage = "unavailable";
     return -1;
 }
 #endif

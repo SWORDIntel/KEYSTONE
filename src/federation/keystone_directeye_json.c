@@ -391,3 +391,84 @@ done:
     free(keys);
     return parsed ? 0 : -1;
 }
+
+int keystone_directeye_project_links(const void* record_json, size_t record_len,
+                                     const char* record_id, void* output,
+                                     size_t output_capacity, size_t* output_len) {
+    if (output_len) *output_len = 0u;
+    if (!record_json || !record_len || record_len > DIRECTEYE_JSON_MAX_BYTES ||
+        !record_id || !record_id_valid(record_id) || !output || !output_len) return -1;
+    directeye_json_parser_t parser = { .data = record_json, .length = record_len, .position = 0u };
+    json_ws(&parser);
+    if (parser.position >= parser.length || parser.data[parser.position++] != '{') return -1;
+    char (*keys)[DIRECTEYE_JSON_KEY_MAX + 1u] = calloc(DIRECTEYE_JSON_MAX_MEMBERS, sizeof(*keys));
+    if (!keys) return -1;
+    size_t count = 0u, links_start = 0u, links_len = 0u;
+    size_t provenance_start = 0u, provenance_len = 0u;
+    int schema_v2 = 0, complete = 0;
+    json_ws(&parser);
+    while (parser.position < parser.length && count < DIRECTEYE_JSON_MAX_MEMBERS &&
+           parser.data[parser.position] != '}') {
+        size_t key_len = 0u;
+        if (json_string(&parser, keys[count], DIRECTEYE_JSON_KEY_MAX + 1u, &key_len) != 0) break;
+        for (size_t i = 0u; i < count; i++) {
+            if (strlen(keys[i]) == key_len && memcmp(keys[i], keys[count], key_len) == 0)
+                goto done_links;
+        }
+        count++;
+        json_ws(&parser);
+        if (parser.position >= parser.length || parser.data[parser.position++] != ':') break;
+        json_ws(&parser);
+        size_t start = parser.position;
+        if (json_value(&parser, 1u) != 0) break;
+        size_t length = parser.position - start;
+        const char* key = keys[count - 1u];
+        if (strcmp(key, "schema_version") == 0) {
+            uint64_t version = 0u;
+            if (json_uint(parser.data + start, length, &version) != 0 || version != 2u)
+                break;
+            schema_v2 = 1;
+        } else if (strcmp(key, "links") == 0) {
+            if (parser.data[start] != '[') break;
+            links_start = start;
+            links_len = length;
+        } else if (strcmp(key, "provenance") == 0) {
+            if (parser.data[start] != '{') break;
+            provenance_start = start;
+            provenance_len = length;
+        }
+        json_ws(&parser);
+        if (parser.position >= parser.length) break;
+        uint8_t delimiter = parser.data[parser.position++];
+        if (delimiter == '}') { complete = 1; break; }
+        if (delimiter != ',') break;
+        json_ws(&parser);
+    }
+    if (complete && schema_v2 && links_len && provenance_len) {
+        json_ws(&parser);
+        if (parser.position == parser.length) {
+            char prefix[KEYSTONE_DIRECTEYE_RECORD_ID_MAX + 32u];
+            int n = snprintf(prefix, sizeof(prefix), "{\"record_id\":\"%s\",\"links\":", record_id);
+            const char separator[] = ",\"provenance\":";
+            if (n > 0 && (size_t)n < sizeof(prefix)) {
+                size_t total = (size_t)n + links_len + sizeof(separator) - 1u + provenance_len + 1u;
+                if (total <= output_capacity) {
+                    uint8_t* dest = output;
+                    memcpy(dest, prefix, (size_t)n);
+                    size_t used = (size_t)n;
+                    memcpy(dest + used, parser.data + links_start, links_len);
+                    used += links_len;
+                    memcpy(dest + used, separator, sizeof(separator) - 1u);
+                    used += sizeof(separator) - 1u;
+                    memcpy(dest + used, parser.data + provenance_start, provenance_len);
+                    used += provenance_len;
+                    dest[used++] = '}';
+                    *output_len = used;
+                }
+            }
+        }
+    }
+done_links:
+    free(keys);
+    return *output_len ? 0 : -1;
+}

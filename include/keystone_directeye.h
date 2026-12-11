@@ -74,8 +74,15 @@ typedef struct {
 
 /* Fetch one page through QIHSE's authenticated sealed Controller client,
  * project and reopen it, then ACK exactly the published page cursor. Returns
- * 0 after durable publication+ACK, -2 if publication succeeded but ACK failed. */
+ * 0 after durable publication+ACK, -2 if publication succeeded but ACK failed.
+ * On failure keystone_directeye_last_stage() names the failing stage. */
 int keystone_directeye_consume_once(const keystone_directeye_qihse_config_t* config);
+
+/* Diagnostic: stage of the most recent keystone_directeye_consume_once failure
+ * on the calling thread ("config", "connect", "feed", "feed-shape", "alloc",
+ * "parse", "project", "ack"; "unavailable" in non-QIHSE builds), or NULL after
+ * a successful call. */
+const char* keystone_directeye_last_stage(void);
 
 /* Query-time record map and authorization join. Returns 0 and copies the exact
  * JSON payload on authorized live records, 1 for absent/deleted/denied, -1 on
@@ -89,6 +96,12 @@ int keystone_directeye_record_read(
     size_t payload_capacity,
     size_t* payload_len
 );
+
+/* Extract only outgoing links and source provenance from an authorized typed-v2
+ * record payload. Returns 0 on success, -1 on malformed input or short output. */
+int keystone_directeye_project_links(const void* record_json, size_t record_len,
+                                     const char* record_id, void* output,
+                                     size_t output_capacity, size_t* output_len);
 
 #ifdef __cplusplus
 }

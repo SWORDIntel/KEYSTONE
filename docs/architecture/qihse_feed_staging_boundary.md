@@ -67,6 +67,33 @@ the persisted projection through its DIRECTEYE record-get IPC when started with
 `--directeye-publication <dir>`. The existing analysis-artifact writer's
 `kp14.analysis.*` events and `KEYSTONE.FEED.*` journal remain separate.
 
+### Building and running the QKP fixture
+
+```
+make bin/test_directeye_projection KEYSTONE_ENABLE_DIRECTEYE_QIHSE=1 QIHSE_ROOT=<sdk-export> -j30
+./bin/test_directeye_projection
+```
+
+`QIHSE_ROOT` is an SDK export (`include/`, `persistence/`, `libqihse.so` in
+checkout layout) whose headers and library come from the same engine build. The
+binary is pinned to that library with an absolute `DT_RPATH`, because
+`LD_LIBRARY_PATH` would otherwise select the deployment prefix's `libqihse.so`
+and pair the objects with a different engine vintage.
+
+Objects embed their compile flags and the build records them in
+`keystone-build-config.stamp`: switching between a default build and
+`KEYSTONE_ENABLE_DIRECTEYE_QIHSE=1` recompiles every dependent object once per
+switch. Without that stamp a default build could leave a non-QIHSE
+`src/federation/keystone_directeye.o` (`consume_once` stub) to be relinked into
+the QIHSE test, which then failed at the first consume with no other symptom
+(2026-12-10).
+
+On failure the child prints `consume_once rc=<n> stage=<stage>` before the
+assertion. `stage=unavailable` means the linked consumer object is the non-QIHSE
+stub; `stage=config` means the consumer rejected its configuration — the
+fixture server port is the only value it reads through the RESP API, so check
+the header/library vintage first.
+
 For a production projection, establish the source event contract first:
 DIRECTEYE record identity and schema/version, create/update/delete semantics,
 source generation and cursor, tenant/classification/SCI, and bounded payload.
