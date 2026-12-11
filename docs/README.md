@@ -16,6 +16,7 @@ The root [README](../README.md) is intentionally written as a high-level introdu
 | [BUILD_MODES.md](BUILD_MODES.md) | Native, scalar, OpenMP, optional Fortran, archive, daemon (`keystoned`), and standalone CLI (`tgrep`) builds. |
 | [INTEGRATION.md](INTEGRATION.md) | Embedding KEYSTONE into another application, CITADEL control plane, or data pipeline. |
 | [aimem-vector.md](aimem-vector.md) | Experimental, candidate-only AIMEM vector API and its QIHSE authorization/integration boundary; not connected to the live AIMEM service. |
+| [Certified workflow replay](technical/certified-workflow-replay.md) | Generic v1 certification and volatile IPC readiness; optional local C checkpoint save and recovery. |
 | [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) | Current measurement rules, calibration benchmarks, and throughput proofs. |
 | [ACCELERATOR_CONTRACT.md](ACCELERATOR_CONTRACT.md) | Requirements a GPU/NPU/AMX accelerator backend must satisfy before it is treated as supported. |
 | [TELEMETRY_PROCESSOR.md](TELEMETRY_PROCESSOR.md) | Streaming telemetry processor implementation and usage. |

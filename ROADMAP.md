@@ -140,6 +140,49 @@ Formulated in architectural review with frontier model Sol (`gpt-5.6-sol`). See 
 
 ## 3. Backlog & Hardware Scaling
 
+### Foundations from the parked compact-search experiment (2026-11-16)
+
+**Conditional improvement foundations, not a delivery commitment or completed
+KEYSTONE integration.** The companion `tgrep` repository's
+`experiments/compact-search/` is parked; rg remains the working tool. Existing
+checklists are unchanged. Reuse lessons only when a future consumer justifies work.
+
+- **Reduce candidate I/O first.** Compact global delta-varint postings and selective
+  intersections can avoid most content reads. Verify candidates against current
+  data; do not trust stale negatives. QIHSE remains authoritative, including
+  authenticated-principal authorization rechecks wherever its data is involved.
+- **Pack only within proven bounds.** Six-byte gram/document records instead of
+  eight-byte records saved 25% of scratch representation. Encoding width must remain
+  justified by document-ID bounds; this is not a 25% total-system memory claim.
+- **Bound construction, batch I/O.** Budget-derived external-sort runs, bounded
+  merge fan-in and metadata, block sorting/writes, and buffered run readers replace
+  unbounded accumulation and millions of per-record syscalls. These are reusable
+  construction techniques, not a claim that the prototype reaches arbitrary scale.
+- **Account for publication peaks.** Reserve retained + scratch + replacement bytes
+  and serialize/reserve cooperating writers within an explicit namespace. Immutable
+  atomic publication and old-generation-preserving refusal tests are foundations;
+  orphan reclamation needs a separate safe recovery design. Namespace accounting
+  does not cover snapshots, external writers, or open-but-unlinked generations.
+- **Treat freshness as a workload cost.** Reliable incremental tracking with gap
+  and restart recovery could remove repeated full-tree validation; this remains a
+  hypothesis to benchmark, not an implemented or measured improvement here.
+- **Require consumer-shaped evidence.** Independent oracle tests should cover
+  broad/short/absent queries, dirty trees, corruption, permissions, and refusal.
+  Measure cold/warm performance plus build/update amortization and end-to-end
+  latency. Fixed-string filtering is not AST/CodeGraph extraction, nor equivalent
+  to all Hax case-folding, hidden-file, multi-pattern, or output contracts.
+
+Observed QIHSE source-tree sample (2026-11-15): 13,818 visible files, 11,783 indexed,
+2,035 scan-only; 19,892,249-byte index; 71,048,550 scratch bytes in 68 runs. Five
+filename queries and one 14-line query matched rg. Six alternating warm-cache
+trials per pattern yielded median compact-search/rg seconds of 0.10/0.165
+(selective), 0.11/0.16 (broad), and 0.10/0.13 (absent). Coarse timing and a small
+live-tree sample do not prove general engine, Hax, or graph-builder speedups.
+Reusable implementation and proof methods are in the companion experiment's
+`src/main.rs`, `proof.py`, `line_proof.py`, and `storage_proof.py`; `README.md` and
+`STORAGE_RESULTS.md` describe its design and limits. This source-tree timing
+observation is separate from those documents' pinned benchmark runs.
+
 ### Fortran & Scientific Search
 - [x] **Expanded Workload Benchmarking**:
   - Evaluated Fortran `keystone_batch_search_i64` and `keystone_search_batch_fortran` across sparse, strided, and mixed hit/miss distributions in `tests/test_fortran_workloads.c`.
