@@ -26,10 +26,10 @@ struct qkp_fixture {
     const char* trusted_clients[1];
 };
 
-static uint64_t execute_mutation(qkp_fixture_t* fixture, const char* operation_id,
-                                 const char* verb, const char* expected_sequence,
-                                 const char* payload) {
-    const char* args[6] = {"DIRECTEYE.RECORD.MUTATE", operation_id, "asset-1", verb,
+static uint64_t execute_mutation(qkp_fixture_t* fixture, const char* record_id,
+                                 const char* operation_id, const char* verb,
+                                 const char* expected_sequence, const char* payload) {
+    const char* args[6] = {"DIRECTEYE.RECORD.MUTATE", operation_id, record_id, verb,
                            expected_sequence, payload};
     size_t argc = payload ? 6u : 5u;
     qihse_resp_arg_t wire[6];
@@ -119,7 +119,8 @@ qkp_fixture_t* qkp_fixture_create(const char* root, char* client_keys, size_t cl
     config.pqc.require = true;
     fixture->server = qihse_resp_server_create(&config);
     TEST_ASSERT(fixture->server != NULL);
-    TEST_ASSERT(execute_mutation(fixture, "11111111-1111-4111-8111-111111111111",
+    TEST_ASSERT(execute_mutation(fixture, "asset-1",
+                                 "11111111-1111-4111-8111-111111111111",
                                  "UPSERT", "0", "{\"value\":\"first\"}") > 0u);
     TEST_ASSERT(qihse_resp_server_start(fixture->server));
     return fixture;
@@ -133,7 +134,14 @@ uint64_t qkp_fixture_mutate(qkp_fixture_t* fixture, const char* operation_id,
                             const char* verb, const char* expected_sequence,
                             const char* payload) {
     TEST_ASSERT(fixture != NULL);
-    return execute_mutation(fixture, operation_id, verb, expected_sequence, payload);
+    return execute_mutation(fixture, "asset-1", operation_id, verb, expected_sequence, payload);
+}
+
+uint64_t qkp_fixture_mutate_record(qkp_fixture_t* fixture, const char* record_id,
+                                   const char* operation_id, const char* verb,
+                                   const char* expected_sequence, const char* payload) {
+    TEST_ASSERT(fixture != NULL && record_id != NULL && *record_id != '\0');
+    return execute_mutation(fixture, record_id, operation_id, verb, expected_sequence, payload);
 }
 
 int qkp_fixture_ack_is_durable(qkp_fixture_t* fixture) {
