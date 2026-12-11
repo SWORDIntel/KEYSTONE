@@ -1,11 +1,19 @@
 # KEYSTONE Makefile
 # Standard make / make test workflow
 
+# Bare `make` must build the project. The -include of generated .d files and the
+# build-config stamp rule both introduce targets before `all`, so without this
+# the default goal becomes whichever object a stale .d file names first and a
+# plain `make` compiles that single object instead of the whole project.
+.DEFAULT_GOAL := all
+
 CC      := gcc
 MARCH   ?=
 KEYSTONE_ARCH_FLAGS ?=
 CFLAGS  := -O3 $(KEYSTONE_ARCH_FLAGS) $(if $(strip $(MARCH)),-march=$(MARCH)) -fPIC -Wall -Wextra -Werror=implicit-function-declaration -I./include
 LDFLAGS := -lm -ldl
+# Track header dependencies for every C object; .d files are written beside .o.
+CFLAGS  += -MMD -MP
 
 # Optional OpenMP (default: auto-enabled if the compiler supports it,
 # since multi-core CPUs benefit from parallel batch search.  Set
@@ -106,7 +114,12 @@ ifeq ($(KEYSTONE_ENABLE_DIRECTEYE_QIHSE),1)
         $(error KEYSTONE_ENABLE_DIRECTEYE_QIHSE=1 requires QIHSE_ROOT)
     endif
     DIRECTEYE_QIHSE_CFLAGS := -DKEYSTONE_ENABLE_DIRECTEYE_QIHSE -I"$(QIHSE_ROOT)/include" -I"$(QIHSE_ROOT)"
-    DIRECTEYE_QIHSE_LDFLAGS := -L"$(QIHSE_ROOT)" -L"$(QIHSE_ROOT)/lib" -lqihse -Wl,-rpath,"$(QIHSE_ROOT)" -Wl,-rpath,"$(QIHSE_ROOT)/lib"
+    # Pin the runtime search to the SDK actually linked against. The path must
+    # be absolute (a relative QIHSE_ROOT bakes a cwd-dependent ../QIHSE) and
+    # old-style (DT_RPATH): DT_RUNPATH is searched after LD_LIBRARY_PATH, which
+    # here names /rpool/data/db/qihse/lib -> the live engine build, silently
+    # pairing objects compiled against one SDK vintage with another library.
+    DIRECTEYE_QIHSE_LDFLAGS := -L"$(QIHSE_ROOT)" -L"$(QIHSE_ROOT)/lib" -lqihse -Wl,--disable-new-dtags -Wl,-rpath,"$(abspath $(QIHSE_ROOT))" -Wl,-rpath,"$(abspath $(QIHSE_ROOT))/lib"
     DIRECTEYE_QIHSE_TEST_OBJ := tests/test_directeye_qkp_fixture.o
     CFLAGS += $(DIRECTEYE_QIHSE_CFLAGS)
     LDFLAGS += $(DIRECTEYE_QIHSE_LDFLAGS)
@@ -400,7 +413,7 @@ TEST_SRC += tests/test_keystone_fabric.c tests/test_cuda_backend.c tests/test_fe
             tests/test_federated_query_rag.c tests/test_workflow_index.c \
             tests/test_workflow_projector_reader.c \
             tests/test_workflow_adversarial_gates.c \
-            tests/test_workflow_checkpoint_recovery.c \
+            tests/test_workflow_checkpoint_recovery.c tests/test_workflow_certified_replay.c \
             tests/test_aimem_vector.c
 TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_envelope bin/test_persistence_fuzz bin/test_federation_transport bin/test_bootstrap bin/test_manifest bin/test_custody_manifest \
             bin/test_exact_temporal_index bin/test_keystoned_service \
@@ -409,7 +422,7 @@ TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_e
             bin/test_federated_query_rag bin/test_workflow_index \
             bin/test_workflow_projector_reader \
             bin/test_workflow_adversarial_gates \
-            bin/test_workflow_checkpoint_recovery \
+            bin/test_workflow_checkpoint_recovery bin/test_workflow_certified_replay \
             bin/test_aimem_vector
 
 OBJS    := $(SRC:.c=.o)
@@ -420,6 +433,33 @@ BENCH_SRC := benchmarks/dsmil_benchmark.c benchmarks/performance_proof.c benchma
 BENCH_BIN := benchmarks/dsmil_benchmark benchmarks/performance_proof benchmarks/trigram_benchmark \
              benchmarks/bench_memory_ramp benchmarks/bench_federation \
              benchmarks/bench_workflow_latency
+
+DEP_FILES := $(SRC:.c=.d) $(TEST_SRC:.c=.d) $(BENCH_SRC:.c=.d) \
+             $(wildcard src/*.d src/*/*.d tests/*.d tests/persistence_fuzz/*.d \
+                        benchmarks/*.d tools/*.d scripts/*.d)
+# Generated header dependencies for all C objects; missing .d files are ignored.
+-include $(DEP_FILES)
+
+# Build-configuration stamp. Objects embed their compile flags (feature defines
+# such as KEYSTONE_ENABLE_DIRECTEYE_QIHSE, include paths), but make compares only
+# source mtimes, so a flag change would relink objects built under the previous
+# configuration; a non-QIHSE keystone_directeye.o (consume_once stub) was linked
+# into the QKP fixture binary that way. The stamp is rewritten only when the
+# compile command changes, which dates every object for recompilation.
+# (make -n cannot run the check and therefore always shows a recompile.)
+export KEYSTONE_BUILD_CONF := $(CC) $(CFLAGS)
+KEYSTONE_BUILD_STAMP := keystone-build-config.stamp
+$(KEYSTONE_BUILD_STAMP): keystone-build-conf-check
+	@mkdir -p $(dir $@)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$$KEYSTONE_BUILD_CONF" ]; then \
+		printf '%s\n' "$$KEYSTONE_BUILD_CONF" > $@.tmp && mv -f $@.tmp $@; \
+		echo "keystone: compile flags changed; recompiling objects"; \
+	fi
+
+.PHONY: keystone-build-conf-check
+keystone-build-conf-check:
+
+$(OBJS) $(TEST_SRC:.c=.o) $(BENCH_SRC:.c=.o): $(KEYSTONE_BUILD_STAMP)
 
 .PHONY: all lib tests test check run-tests benchmarks clean tgrep keystoned projector-daemon asan valgrind install install-host
 
@@ -576,6 +616,13 @@ bin/test_manifest: $(OBJS) $(FORTRAN_OBJ) tests/test_manifest.o | bin
 bin/test_custody_manifest: $(OBJS) $(FORTRAN_OBJ) tests/test_custody_manifest.o | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
+# Explicit header prerequisites: without generated dep files, header-only
+# edits never rebuild their consumers (already bit the QKP fixture binary).
+tests/test_directeye_projection.o tests/test_keystoned_service.o \
+src/service/keystoned_client.o src/service/keystoned_server.o: include/keystoned.h
+tests/test_directeye_projection.o src/federation/keystone_directeye_json.o \
+src/federation/keystone_directeye.o: include/keystone_directeye.h
+
 bin/test_directeye_projection: $(OBJS) $(FORTRAN_OBJ) tests/test_directeye_projection.o $(DIRECTEYE_QIHSE_TEST_OBJ) | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
@@ -586,6 +633,9 @@ bin/test_workflow_adversarial_gates: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_workflow_checkpoint_recovery: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_checkpoint_recovery.o | bin
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+bin/test_workflow_certified_replay: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_certified_replay.o | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_aimem_vector: src/query/keystone_aimem_vector.o tests/test_aimem_vector.o | bin
@@ -656,6 +706,7 @@ libkeystone.so $(filter-out bin/test_aimem_vector,$(TEST_BIN)) $(BENCH_BIN) bin/
 endif
 
 clean:
+	rm -f $(DEP_FILES) $(KEYSTONE_BUILD_STAMP)
 	rm -f $(OBJS) src/keystone_avx512.o src/keystone_avx512_search.o tests/*.o benchmarks/*.o tools/*.o src/projector/*.o libkeystone.so $(BENCH_BIN)
 	rm -rf bin
 	rm -f scripts/compare_search_auto

@@ -10,6 +10,10 @@ lib/
 *.idx
 .tgrep.idx
 
+# Generated dependency files and build-configuration stamp
+*.d
+keystone-build-config.stamp
+
 # Generated headers
 include/keystone/
 
@@ -19,6 +23,7 @@ benchmarks/performance_proof
 benchmarks/trigram_benchmark
 benchmarks/bench_memory_ramp
 benchmarks/bench_federation
+benchmarks/bench_workflow_latency
 
 # Benchmark results & generated artifacts
 benchmark_comparison.png
