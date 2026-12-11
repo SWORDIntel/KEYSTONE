@@ -12,8 +12,25 @@ extern "C" {
 #define KEYSTONE_WORKFLOW_PAGE_MAX 256u
 #define KEYSTONE_WORKFLOW_BATCH_MAX 4096u
 #define KEYSTONE_WORKFLOW_HISTORY_ID_SIZE 32u
+#define KEYSTONE_WORKFLOW_CERTIFICATION_VERSION 1u
 
 typedef struct keystone_workflow_index keystone_workflow_index_t;
+
+/* Caller-verified source-prefix attestation. IDs and digest are opaque SHA-256
+ * values; KEYSTONE does not verify source identity or the upstream proof. */
+typedef struct {
+    uint32_t version;
+    uint32_t reserved;
+    uint8_t source_id[32];
+    uint8_t group_id[32];
+    uint8_t history_id[32];
+    uint8_t proof_digest[32];
+    uint64_t writer_epoch;
+    uint64_t config_generation;
+    uint64_t index_generation;
+    uint64_t principal_generation;
+    uint64_t watermark;
+} keystone_workflow_certification_t;
 
 typedef enum {
     KEYSTONE_WORKFLOW_OK = 0,
@@ -27,7 +44,8 @@ typedef enum {
     KEYSTONE_WORKFLOW_CORRUPT = -8
 } keystone_workflow_result_t;
 
-/* No payload, source key, path, plaintext, or content-derived token is accepted. */
+/* Candidate entries never accept payload, source key, path, plaintext, or
+ * content-derived token; certification identifiers are separate opaque digests. */
 typedef struct {
     keystone_uuid_t record_id;
     keystone_uuid_t owner_id;
@@ -102,6 +120,14 @@ keystone_workflow_result_t keystone_workflow_index_unseal_with_proof(
 /* Returns nonzero if the index is currently sealed awaiting proof. */
 int keystone_workflow_index_is_sealed(const keystone_workflow_index_t *index);
 
+/* Restore a certified checkpoint only after checking its keyed whole-snapshot
+ * seal AND comparing the caller-verified source attestation. Legacy checkpoints
+ * cannot acquire certified readiness by unsealing them. */
+keystone_workflow_result_t keystone_workflow_index_unseal_certified(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *expected,
+    const uint8_t secret_key[32]);
+
 /* Compute the 32-byte HMAC-SHA256 seal for an index given a 32-byte secret key. */
 keystone_workflow_result_t keystone_workflow_index_compute_seal(
     const keystone_workflow_index_t *index,
@@ -157,6 +183,21 @@ keystone_workflow_result_t keystone_workflow_index_stage_batch(
  * complete authenticated source prefix before publishing. */
 keystone_workflow_result_t keystone_workflow_index_publish(
     keystone_workflow_index_t *index, uint64_t expected_target);
+
+/* Bind an already published prefix, or atomically publish a staged prefix and
+ * its certification. Legacy ingest/publish invalidate a prior certification. */
+keystone_workflow_result_t keystone_workflow_index_certify(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *certification);
+keystone_workflow_result_t keystone_workflow_index_publish_certified(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *certification);
+/* Exact certificate match and watermark >= required_watermark are mandatory.
+ * Stage state never contributes to readiness. */
+keystone_workflow_result_t keystone_workflow_index_check_readiness(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *expected,
+    uint64_t required_watermark);
 keystone_workflow_result_t keystone_workflow_index_abort_stage(
     keystone_workflow_index_t *index);
 /* Zero if no stage exists or its history is unverified. */

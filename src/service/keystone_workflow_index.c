@@ -19,13 +19,19 @@
 #endif
 
 #define SNAPSHOT_VERSION 3u
+#define SNAPSHOT_CERTIFIED_VERSION 4u
 #define SNAPSHOT_HEADER_SIZE 68u
+#define SNAPSHOT_CERT_SIZE 176u
+#define SNAPSHOT_CERT_HEADER_SIZE (SNAPSHOT_HEADER_SIZE + SNAPSHOT_CERT_SIZE)
+_Static_assert(sizeof(keystone_workflow_certification_t) == SNAPSHOT_CERT_SIZE,
+               "workflow certification IPC layout must match v1 checkpoint encoding");
 #define SNAPSHOT_ENTRY_SIZE 60u
 #define SNAPSHOT_TRAILER_SIZE 4u
 #define SNAPSHOT_SEAL_SIZE 32u
 #define SNAPSHOT_FLAG_AUTHENTICATED 0x00000001u
 #define SNAPSHOT_MAX_ENTRIES (8u * 1024u * 1024u)
 static const unsigned char snapshot_magic[8] = {'K','W','F','I','D','X','0','3'};
+static const unsigned char certified_magic[8] = {'K','W','F','I','D','X','0','4'};
 
 struct keystone_workflow_index {
     pthread_mutex_t lock;
@@ -39,6 +45,9 @@ struct keystone_workflow_index {
     int needs_prefix_proof;
     int has_seal;
     unsigned char seal[SNAPSHOT_SEAL_SIZE];
+    keystone_workflow_certification_t certification;
+    int certified;
+    int certified_checkpoint;
     keystone_workflow_entry_t *stage_entries;
     size_t stage_count;
     size_t stage_capacity;
@@ -65,6 +74,73 @@ static uint64_t get_u64(const unsigned char *p) {
     uint64_t value = 0;
     for (unsigned i = 0; i < 8; ++i) value |= (uint64_t)p[i] << (8 * i);
     return value;
+}
+
+static void encode_cert(unsigned char out[SNAPSHOT_CERT_SIZE],
+                        const keystone_workflow_certification_t *cert) {
+    put_u32(out, cert->version);
+    put_u32(out + 4, cert->reserved);
+    memcpy(out + 8, cert->source_id, 32);
+    memcpy(out + 40, cert->group_id, 32);
+    memcpy(out + 72, cert->history_id, 32);
+    memcpy(out + 104, cert->proof_digest, 32);
+    put_u64(out + 136, cert->writer_epoch);
+    put_u64(out + 144, cert->config_generation);
+    put_u64(out + 152, cert->index_generation);
+    put_u64(out + 160, cert->principal_generation);
+    put_u64(out + 168, cert->watermark);
+}
+
+static void decode_cert(keystone_workflow_certification_t *cert,
+                        const unsigned char in[SNAPSHOT_CERT_SIZE]) {
+    memset(cert, 0, sizeof(*cert));
+    cert->version = get_u32(in);
+    cert->reserved = get_u32(in + 4);
+    memcpy(cert->source_id, in + 8, 32);
+    memcpy(cert->group_id, in + 40, 32);
+    memcpy(cert->history_id, in + 72, 32);
+    memcpy(cert->proof_digest, in + 104, 32);
+    cert->writer_epoch = get_u64(in + 136);
+    cert->config_generation = get_u64(in + 144);
+    cert->index_generation = get_u64(in + 152);
+    cert->principal_generation = get_u64(in + 160);
+    cert->watermark = get_u64(in + 168);
+}
+
+static int cert_valid(const keystone_workflow_certification_t *cert) {
+    if (!cert || cert->version != KEYSTONE_WORKFLOW_CERTIFICATION_VERSION ||
+        cert->reserved || !cert->writer_epoch || !cert->config_generation ||
+        !cert->index_generation || !cert->principal_generation) return 0;
+    const unsigned char *ids[] = {cert->source_id, cert->group_id,
+                                  cert->history_id, cert->proof_digest};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        int nonzero = 0;
+        for (size_t j = 0; j < 32; ++j) nonzero |= ids[i][j];
+        if (!nonzero) return 0;
+    }
+    return 1;
+}
+
+static int cert_equal(const keystone_workflow_certification_t *a,
+                      const keystone_workflow_certification_t *b) {
+    unsigned char left[SNAPSHOT_CERT_SIZE], right[SNAPSHOT_CERT_SIZE];
+    encode_cert(left, a);
+    encode_cert(right, b);
+    return memcmp(left, right, sizeof(left)) == 0;
+}
+
+static int cert_transition(const keystone_workflow_index_t *index,
+                           const keystone_workflow_certification_t *cert) {
+    if (index->certification.version != KEYSTONE_WORKFLOW_CERTIFICATION_VERSION)
+        return 1;
+    const keystone_workflow_certification_t *old = &index->certification;
+    return memcmp(old->source_id, cert->source_id, 32) == 0 &&
+           memcmp(old->group_id, cert->group_id, 32) == 0 &&
+           cert->writer_epoch >= old->writer_epoch &&
+           cert->config_generation >= old->config_generation &&
+           cert->index_generation >= old->index_generation &&
+           cert->principal_generation >= old->principal_generation &&
+           cert->watermark >= old->watermark;
 }
 
 static uint32_t crc_table[256];
@@ -355,6 +431,7 @@ keystone_workflow_result_t keystone_workflow_index_ingest_batch(
     }
     if (count == 0) {
         index->watermark = through_inclusive;
+        index->certified = 0;
         pthread_mutex_unlock(&index->lock);
         return KEYSTONE_WORKFLOW_OK;
     }
@@ -382,6 +459,7 @@ keystone_workflow_result_t keystone_workflow_index_ingest_batch(
         index->capacity = capacity;
         index->count = staged_count;
         index->watermark = through_inclusive;
+        index->certified = 0;
     } else {
         free(staged);
     }
@@ -502,18 +580,12 @@ keystone_workflow_result_t keystone_workflow_index_stage_batch(
     return KEYSTONE_WORKFLOW_OK;
 }
 
-keystone_workflow_result_t keystone_workflow_index_publish(
+static keystone_workflow_result_t publish_locked(
     keystone_workflow_index_t *index, uint64_t expected_target) {
-    if (!index || expected_target == 0) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
-    pthread_mutex_lock(&index->lock);
-    if (!index->history_verified) {
-        pthread_mutex_unlock(&index->lock);
-        return KEYSTONE_WORKFLOW_STALE;
-    }
-    if (!index->stage_active || index->stage_watermark != expected_target) {
-        pthread_mutex_unlock(&index->lock);
+    if (!expected_target) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    if (!index->history_verified) return KEYSTONE_WORKFLOW_STALE;
+    if (!index->stage_active || index->stage_watermark != expected_target)
         return KEYSTONE_WORKFLOW_CONFLICT;
-    }
     if (index->stage_changed) {
         free(index->entries);
         index->entries = index->stage_entries;
@@ -527,8 +599,70 @@ keystone_workflow_result_t keystone_workflow_index_publish(
     index->stage_watermark = 0;
     index->stage_active = 0;
     index->stage_changed = 0;
-    pthread_mutex_unlock(&index->lock);
     return KEYSTONE_WORKFLOW_OK;
+}
+
+keystone_workflow_result_t keystone_workflow_index_publish(
+    keystone_workflow_index_t *index, uint64_t expected_target) {
+    if (!index) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    pthread_mutex_lock(&index->lock);
+    keystone_workflow_result_t result = publish_locked(index, expected_target);
+    if (result == KEYSTONE_WORKFLOW_OK) index->certified = 0;
+    pthread_mutex_unlock(&index->lock);
+    return result;
+}
+
+keystone_workflow_result_t keystone_workflow_index_certify(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *cert) {
+    if (!index || !cert_valid(cert)) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    pthread_mutex_lock(&index->lock);
+    keystone_workflow_result_t result = KEYSTONE_WORKFLOW_OK;
+    if (!index->history_verified || index->needs_prefix_proof)
+        result = KEYSTONE_WORKFLOW_STALE;
+    else if (index->stage_active || cert->watermark != index->watermark ||
+             memcmp(cert->history_id, index->history_id, 32) != 0 ||
+             !cert_transition(index, cert))
+        result = KEYSTONE_WORKFLOW_CONFLICT;
+    else { index->certification = *cert; index->certified = 1; }
+    pthread_mutex_unlock(&index->lock);
+    return result;
+}
+
+keystone_workflow_result_t keystone_workflow_index_publish_certified(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *cert) {
+    if (!index || !cert_valid(cert)) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    pthread_mutex_lock(&index->lock);
+    keystone_workflow_result_t result;
+    if (memcmp(cert->history_id, index->history_id, 32) != 0 ||
+        !cert_transition(index, cert))
+        result = KEYSTONE_WORKFLOW_CONFLICT;
+    else {
+        result = publish_locked(index, cert->watermark);
+        if (result == KEYSTONE_WORKFLOW_OK) {
+            index->certification = *cert;
+            index->certified = 1;
+        }
+    }
+    pthread_mutex_unlock(&index->lock);
+    return result;
+}
+
+keystone_workflow_result_t keystone_workflow_index_check_readiness(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *expected,
+    uint64_t required_watermark) {
+    if (!index || !cert_valid(expected)) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    pthread_mutex_lock(&index->lock);
+    keystone_workflow_result_t result =
+        index->history_verified && !index->needs_prefix_proof &&
+        index->certified && index->watermark >= required_watermark &&
+        index->watermark == index->certification.watermark &&
+        cert_equal(&index->certification, expected)
+        ? KEYSTONE_WORKFLOW_OK : KEYSTONE_WORKFLOW_STALE;
+    pthread_mutex_unlock(&index->lock);
+    return result;
 }
 
 keystone_workflow_result_t keystone_workflow_index_abort_stage(
@@ -777,18 +911,61 @@ static void ks_hmac_sha256(const unsigned char *key, size_t key_len,
     ks_sha256_final(&ctx, out);
 }
 
+static void certified_header(unsigned char header[SNAPSHOT_CERT_HEADER_SIZE],
+                             uint64_t watermark, size_t count,
+                             const unsigned char history_id[32],
+                             const keystone_workflow_certification_t *cert) {
+    memset(header, 0, SNAPSHOT_CERT_HEADER_SIZE);
+    memcpy(header, certified_magic, sizeof(certified_magic));
+    put_u32(header + 8, SNAPSHOT_CERTIFIED_VERSION);
+    put_u64(header + 12, watermark);
+    put_u64(header + 20, count);
+    put_u32(header + 28, SNAPSHOT_ENTRY_SIZE);
+    put_u32(header + 32, SNAPSHOT_FLAG_AUTHENTICATED);
+    memcpy(header + 36, history_id, 32);
+    encode_cert(header + SNAPSHOT_HEADER_SIZE, cert);
+}
+
+static void certified_seal(const uint8_t secret_key[32],
+                           const unsigned char header[SNAPSHOT_CERT_HEADER_SIZE],
+                           const keystone_workflow_entry_t *entries, size_t count,
+                           unsigned char seal[32]) {
+    ks_sha256_t hash;
+    unsigned char digest[32], row[SNAPSHOT_ENTRY_SIZE];
+    ks_sha256_init(&hash);
+    ks_sha256_update(&hash, header, SNAPSHOT_CERT_HEADER_SIZE);
+    for (size_t i = 0; i < count; ++i) {
+        encode_entry(row, &entries[i]);
+        ks_sha256_update(&hash, row, sizeof(row));
+    }
+    ks_sha256_final(&hash, digest);
+    ks_hmac_sha256(secret_key, 32, digest, sizeof(digest), seal);
+}
+
 keystone_workflow_result_t keystone_workflow_index_compute_seal(
     const keystone_workflow_index_t *index,
     const uint8_t secret_key[32],
     uint8_t out_seal[32]) {
     if (!index || !secret_key || !out_seal) return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
     pthread_mutex_lock((pthread_mutex_t *)&index->lock);
-    unsigned char msg[48];
-    memcpy(msg, index->history_id, 32);
-    put_u64(msg + 32, index->watermark);
-    put_u64(msg + 40, (uint64_t)index->count);
+    if (!index->certified &&
+        index->certification.version == KEYSTONE_WORKFLOW_CERTIFICATION_VERSION) {
+        pthread_mutex_unlock((pthread_mutex_t *)&index->lock);
+        return KEYSTONE_WORKFLOW_STALE;
+    }
+    if (index->certified) {
+        unsigned char header[SNAPSHOT_CERT_HEADER_SIZE];
+        certified_header(header, index->watermark, index->count,
+                         index->history_id, &index->certification);
+        certified_seal(secret_key, header, index->entries, index->count, out_seal);
+    } else {
+        unsigned char msg[48];
+        memcpy(msg, index->history_id, 32);
+        put_u64(msg + 32, index->watermark);
+        put_u64(msg + 40, (uint64_t)index->count);
+        ks_hmac_sha256(secret_key, 32, msg, sizeof(msg), out_seal);
+    }
     pthread_mutex_unlock((pthread_mutex_t *)&index->lock);
-    ks_hmac_sha256(secret_key, 32, msg, sizeof(msg), out_seal);
     return KEYSTONE_WORKFLOW_OK;
 }
 
@@ -798,7 +975,9 @@ static keystone_workflow_result_t save_snapshot_internal(
     if (!index || !path || !*path || sizeof(((keystone_uuid_t *)0)->bytes) != 16)
         return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
     pthread_mutex_lock(&index->lock);
-    if (!index->history_verified || !index->history_bound) {
+    if (!index->history_verified || !index->history_bound ||
+        (!index->certified &&
+         index->certification.version == KEYSTONE_WORKFLOW_CERTIFICATION_VERSION)) {
         pthread_mutex_unlock(&index->lock);
         return KEYSTONE_WORKFLOW_STALE;
     }
@@ -806,6 +985,12 @@ static keystone_workflow_result_t save_snapshot_internal(
     uint64_t watermark = index->watermark;
     unsigned char history_id[KEYSTONE_WORKFLOW_HISTORY_ID_SIZE];
     memcpy(history_id, index->history_id, sizeof(history_id));
+    int certified = index->certified;
+    keystone_workflow_certification_t cert = index->certification;
+    if (certified && !secret_key) {
+        pthread_mutex_unlock(&index->lock);
+        return KEYSTONE_WORKFLOW_STALE;
+    }
     if (count > SNAPSHOT_MAX_ENTRIES) {
         pthread_mutex_unlock(&index->lock);
         return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
@@ -820,7 +1005,7 @@ static keystone_workflow_result_t save_snapshot_internal(
 
     unsigned char seal[SNAPSHOT_SEAL_SIZE] = {0};
     uint32_t flags = 0;
-    if (secret_key) {
+    if (secret_key && !certified) {
         flags |= SNAPSHOT_FLAG_AUTHENTICATED;
         unsigned char msg[48];
         memcpy(msg, history_id, 32);
@@ -858,16 +1043,23 @@ static keystone_workflow_result_t save_snapshot_internal(
         return KEYSTONE_WORKFLOW_IO_ERROR;
     }
     pthread_once(&crc_once, init_crc_table);
-    unsigned char header[SNAPSHOT_HEADER_SIZE] = {0};
-    memcpy(header, snapshot_magic, sizeof(snapshot_magic));
-    put_u32(header + 8, SNAPSHOT_VERSION);
-    put_u64(header + 12, watermark);
-    put_u64(header + 20, count);
-    put_u32(header + 28, SNAPSHOT_ENTRY_SIZE);
-    put_u32(header + 32, flags);
-    memcpy(header + 36, history_id, sizeof(history_id));
-    uint32_t crc = crc_bytes(UINT32_MAX, header, sizeof(header));
-    int failed = write_all(fd, header, sizeof(header)) != 0;
+    unsigned char header[SNAPSHOT_CERT_HEADER_SIZE] = {0};
+    size_t header_size = certified ? SNAPSHOT_CERT_HEADER_SIZE : SNAPSHOT_HEADER_SIZE;
+    if (certified) {
+        certified_header(header, watermark, count, history_id, &cert);
+        certified_seal(secret_key, header, copy, count, seal);
+        flags = SNAPSHOT_FLAG_AUTHENTICATED;
+    } else {
+        memcpy(header, snapshot_magic, sizeof(snapshot_magic));
+        put_u32(header + 8, SNAPSHOT_VERSION);
+        put_u64(header + 12, watermark);
+        put_u64(header + 20, count);
+        put_u32(header + 28, SNAPSHOT_ENTRY_SIZE);
+        put_u32(header + 32, flags);
+        memcpy(header + 36, history_id, sizeof(history_id));
+    }
+    uint32_t crc = crc_bytes(UINT32_MAX, header, header_size);
+    int failed = write_all(fd, header, header_size) != 0;
     for (size_t i = 0; i < count && !failed; ++i) {
         unsigned char row[SNAPSHOT_ENTRY_SIZE];
         encode_entry(row, &copy[i]);
@@ -937,22 +1129,28 @@ keystone_workflow_result_t keystone_workflow_index_load(
         goto done;
     }
     if (st.st_size < (off_t)(SNAPSHOT_HEADER_SIZE + SNAPSHOT_TRAILER_SIZE) ||
-        st.st_size > (off_t)(SNAPSHOT_HEADER_SIZE +
+        st.st_size > (off_t)(SNAPSHOT_CERT_HEADER_SIZE +
                              (uint64_t)SNAPSHOT_MAX_ENTRIES * SNAPSHOT_ENTRY_SIZE +
                              SNAPSHOT_TRAILER_SIZE + SNAPSHOT_SEAL_SIZE))
         goto done;
-    unsigned char header[SNAPSHOT_HEADER_SIZE];
-    if (read_all(fd, header, sizeof(header)) != 0) goto done;
+    unsigned char header[SNAPSHOT_CERT_HEADER_SIZE];
+    if (read_all(fd, header, SNAPSHOT_HEADER_SIZE) != 0) goto done;
+    int certified = memcmp(header, certified_magic, sizeof(certified_magic)) == 0 &&
+                    get_u32(header + 8) == SNAPSHOT_CERTIFIED_VERSION;
+    size_t header_size = certified ? SNAPSHOT_CERT_HEADER_SIZE : SNAPSHOT_HEADER_SIZE;
+    if (certified && read_all(fd, header + SNAPSHOT_HEADER_SIZE,
+                              SNAPSHOT_CERT_SIZE) != 0) goto done;
     uint64_t watermark = get_u64(header + 12);
     uint64_t count64 = get_u64(header + 20);
     uint32_t flags = get_u32(header + 32);
     if ((flags & ~SNAPSHOT_FLAG_AUTHENTICATED) != 0) goto done;
-    uint64_t expected_size = SNAPSHOT_HEADER_SIZE + count64 * SNAPSHOT_ENTRY_SIZE + SNAPSHOT_TRAILER_SIZE;
+    uint64_t expected_size = header_size + count64 * SNAPSHOT_ENTRY_SIZE + SNAPSHOT_TRAILER_SIZE;
     if (flags & SNAPSHOT_FLAG_AUTHENTICATED) {
         expected_size += SNAPSHOT_SEAL_SIZE;
     }
-    if (memcmp(header, snapshot_magic, sizeof(snapshot_magic)) != 0 ||
-        get_u32(header + 8) != SNAPSHOT_VERSION ||
+    if ((!certified && (memcmp(header, snapshot_magic, sizeof(snapshot_magic)) != 0 ||
+                        get_u32(header + 8) != SNAPSHOT_VERSION)) ||
+        (certified && !(flags & SNAPSHOT_FLAG_AUTHENTICATED)) ||
         get_u32(header + 28) != SNAPSHOT_ENTRY_SIZE ||
         count64 > SNAPSHOT_MAX_ENTRIES ||
         (uint64_t)st.st_size != expected_size ||
@@ -965,6 +1163,15 @@ keystone_workflow_result_t keystone_workflow_index_load(
     loaded->history_bound = 1;
     loaded->history_verified = 0;
     loaded->needs_prefix_proof = 1;
+    if (certified) {
+        decode_cert(&loaded->certification, header + SNAPSHOT_HEADER_SIZE);
+        if (!cert_valid(&loaded->certification) ||
+            loaded->certification.watermark != watermark ||
+            memcmp(loaded->certification.history_id, loaded->history_id, 32) != 0)
+            goto done;
+        loaded->certified = 1;
+        loaded->certified_checkpoint = 1;
+    }
     if (count) {
         loaded->entries = calloc(count, sizeof(*loaded->entries));
         ids = malloc(count * sizeof(*ids));
@@ -974,7 +1181,7 @@ keystone_workflow_result_t keystone_workflow_index_load(
         }
     }
     pthread_once(&crc_once, init_crc_table);
-    uint32_t crc = crc_bytes(UINT32_MAX, header, sizeof(header));
+    uint32_t crc = crc_bytes(UINT32_MAX, header, header_size);
     for (size_t i = 0; i < count; ++i) {
         unsigned char row[SNAPSHOT_ENTRY_SIZE];
         if (read_all(fd, row, sizeof(row)) != 0) goto done;
@@ -1030,16 +1237,45 @@ keystone_workflow_result_t keystone_workflow_index_unseal_with_proof(
         pthread_mutex_unlock(&index->lock);
         return KEYSTONE_WORKFLOW_CONFLICT;
     }
-    if (index->has_seal) {
-        if (memcmp(index->seal, signature_or_hmac, SNAPSHOT_SEAL_SIZE) != 0) {
-            pthread_mutex_unlock(&index->lock);
-            return KEYSTONE_WORKFLOW_CONFLICT;
-        }
+    if (index->certified_checkpoint || !index->has_seal) {
+        pthread_mutex_unlock(&index->lock);
+        return KEYSTONE_WORKFLOW_STALE;
+    }
+    if (memcmp(index->seal, signature_or_hmac, SNAPSHOT_SEAL_SIZE) != 0) {
+        pthread_mutex_unlock(&index->lock);
+        return KEYSTONE_WORKFLOW_CONFLICT;
     }
     index->needs_prefix_proof = 0;
     index->history_verified = 1;
     pthread_mutex_unlock(&index->lock);
     return KEYSTONE_WORKFLOW_OK;
+}
+
+keystone_workflow_result_t keystone_workflow_index_unseal_certified(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_t *expected,
+    const uint8_t secret_key[32]) {
+    if (!index || !cert_valid(expected) || !secret_key)
+        return KEYSTONE_WORKFLOW_BAD_ARGUMENT;
+    pthread_mutex_lock(&index->lock);
+    keystone_workflow_result_t result = KEYSTONE_WORKFLOW_STALE;
+    if (index->certified_checkpoint && index->needs_prefix_proof &&
+        index->has_seal && cert_equal(&index->certification, expected)) {
+        unsigned char header[SNAPSHOT_CERT_HEADER_SIZE], seal[32];
+        certified_header(header, index->watermark, index->count,
+                         index->history_id, &index->certification);
+        certified_seal(secret_key, header, index->entries, index->count, seal);
+        unsigned char different = 0;
+        for (size_t i = 0; i < sizeof(seal); ++i)
+            different |= seal[i] ^ index->seal[i];
+        if (!different) {
+            index->needs_prefix_proof = 0;
+            index->history_verified = 1;
+            result = KEYSTONE_WORKFLOW_OK;
+        } else result = KEYSTONE_WORKFLOW_CONFLICT;
+    }
+    pthread_mutex_unlock(&index->lock);
+    return result;
 }
 
 int keystone_workflow_index_is_sealed(const keystone_workflow_index_t *index) {

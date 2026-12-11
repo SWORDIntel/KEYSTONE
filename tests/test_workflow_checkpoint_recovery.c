@@ -183,6 +183,112 @@ static void test_tampered_checkpoint_rejection(void) {
     printf("    [+] Tampered checkpoint cleanly rejected (CRC mismatch).\n");
 }
 
+static uint32_t checkpoint_crc(const unsigned char *data, size_t len) {
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? UINT32_C(0xedb88320) : 0);
+    }
+    return crc ^ UINT32_MAX;
+}
+
+static void test_certified_checkpoint(void) {
+    printf("[*] Certified replay: binding, staged publish, sealed recovery...\n");
+    const char *path = ".test_workflow_certified.ckpt";
+    uint8_t key[32], wrong_key[32], history[32];
+    memset(key, 0x41, sizeof(key));
+    memset(wrong_key, 0x42, sizeof(wrong_key));
+    memset(history, 0x43, sizeof(history));
+    keystone_workflow_certification_t cert = {0};
+    cert.version = KEYSTONE_WORKFLOW_CERTIFICATION_VERSION;
+    memset(cert.source_id, 0x11, 32);
+    memset(cert.group_id, 0x22, 32);
+    memcpy(cert.history_id, history, 32);
+    memset(cert.proof_digest, 0x33, 32);
+    cert.writer_epoch = cert.config_generation = cert.index_generation =
+        cert.principal_generation = 1;
+    cert.watermark = 1;
+    keystone_workflow_index_t *index = keystone_workflow_index_create(0);
+    TEST_ASSERT(index);
+    TEST_ASSERT(keystone_workflow_index_bind_history(index, history) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &cert, 1) == KEYSTONE_WORKFLOW_STALE);
+    keystone_workflow_event_t row = make_event(1, 10, 100);
+    TEST_ASSERT(keystone_workflow_index_ingest(index, &row) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_certify(index, &cert) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &cert, 2) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &cert, 1) == KEYSTONE_WORKFLOW_OK);
+    keystone_workflow_certification_t wrong = cert;
+    wrong.group_id[0] ^= 1;
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &wrong, 1) == KEYSTONE_WORKFLOW_STALE);
+    wrong = cert;
+    wrong.principal_generation++;
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &wrong, 1) == KEYSTONE_WORKFLOW_STALE);
+    wrong = cert;
+    wrong.proof_digest[0] ^= 1;
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &wrong, 1) == KEYSTONE_WORKFLOW_STALE);
+    row = make_event(2, 11, 200);
+    TEST_ASSERT(keystone_workflow_index_stage_batch(index, 1, 2, &row, 1) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &cert, 1) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_certify(index, &cert) == KEYSTONE_WORKFLOW_CONFLICT);
+    keystone_workflow_certification_t next = cert;
+    next.watermark = 2;
+    next.writer_epoch = 2;
+    TEST_ASSERT(keystone_workflow_index_publish_certified(index, &cert) == KEYSTONE_WORKFLOW_CONFLICT);
+    TEST_ASSERT(keystone_workflow_index_publish_certified(index, &next) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &cert, 1) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &next, 2) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_save(index, path) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_save_authenticated(index, path, key) == KEYSTONE_WORKFLOW_OK);
+    keystone_workflow_index_t *restored = NULL;
+    TEST_ASSERT(keystone_workflow_index_load(path, &restored) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_is_sealed(restored));
+    TEST_ASSERT(keystone_workflow_index_check_readiness(restored, &next, 2) == KEYSTONE_WORKFLOW_STALE);
+    uint8_t seal[32];
+    TEST_ASSERT(keystone_workflow_index_compute_seal(index, key, seal) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_unseal_with_proof(restored, history, 2, seal) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_unseal_certified(restored, &wrong, key) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_unseal_certified(restored, &next, wrong_key) == KEYSTONE_WORKFLOW_CONFLICT);
+    TEST_ASSERT(keystone_workflow_index_is_sealed(restored));
+    TEST_ASSERT(keystone_workflow_index_unseal_certified(restored, &next, key) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(restored, &next, 2) == KEYSTONE_WORKFLOW_OK);
+    keystone_workflow_index_destroy(restored);
+
+    /* A recomputed CRC is not a valid keyed seal over the entry bytes. */
+    FILE *file = fopen(path, "r+b");
+    TEST_ASSERT(file);
+    unsigned char prefix[244 + 2 * 60];
+    TEST_ASSERT(fread(prefix, 1, sizeof(prefix), file) == sizeof(prefix));
+    prefix[244 + 52] ^= 1;
+    uint32_t crc = checkpoint_crc(prefix, sizeof(prefix));
+    TEST_ASSERT(fseek(file, 0, SEEK_SET) == 0);
+    TEST_ASSERT(fwrite(prefix, 1, sizeof(prefix), file) == sizeof(prefix));
+    unsigned char trailer[4] = {crc, crc >> 8, crc >> 16, crc >> 24};
+    TEST_ASSERT(fwrite(trailer, 1, sizeof(trailer), file) == sizeof(trailer));
+    TEST_ASSERT(fclose(file) == 0);
+    restored = NULL;
+    TEST_ASSERT(keystone_workflow_index_load(path, &restored) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_unseal_certified(restored, &next, key) == KEYSTONE_WORKFLOW_CONFLICT);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(restored, &next, 2) == KEYSTONE_WORKFLOW_STALE);
+    keystone_workflow_index_destroy(restored);
+    unlink(path);
+
+    row = make_event(3, 12, 300);
+    TEST_ASSERT(keystone_workflow_index_ingest(index, &row) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(index, &next, 2) == KEYSTONE_WORKFLOW_STALE);
+    TEST_ASSERT(keystone_workflow_index_save_authenticated(index, path, key) == KEYSTONE_WORKFLOW_STALE);
+    wrong = next;
+    wrong.watermark = 3;
+    wrong.source_id[0] ^= 1;
+    TEST_ASSERT(keystone_workflow_index_certify(index, &wrong) == KEYSTONE_WORKFLOW_CONFLICT);
+    wrong = next;
+    wrong.watermark = 3;
+    wrong.writer_epoch = 1;
+    TEST_ASSERT(keystone_workflow_index_certify(index, &wrong) == KEYSTONE_WORKFLOW_CONFLICT);
+    keystone_workflow_index_destroy(index);
+    printf("    [+] Certified binding, recovery, and tamper rejection verified.\n");
+}
+
 int main(void) {
     printf("=================================================================\n");
     printf("  KEYSTONE Workflow Candidate Index: Gate 1 Checkpoint Tests    \n");
@@ -190,6 +296,7 @@ int main(void) {
 
     test_authenticated_checkpoint_save_and_unseal();
     test_tampered_checkpoint_rejection();
+    test_certified_checkpoint();
 
     printf("=================================================================\n");
     printf("  GATE 1 CHECKPOINT & RECOVERY: ALL TESTS PASSED (100%% GREEN)    \n");

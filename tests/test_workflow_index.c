@@ -1071,6 +1071,91 @@ static void test_ipc_stage_ownership(void) {
     printf("    [+] Stage ownership and disconnect abort verified.\n");
 }
 
+static void test_ipc_certified_replay(void) {
+    printf("[*] IPC: certified publication and transport-bound readiness...\n");
+    const char *sock = ".test_wf_cert.sock";
+    keystoned_server_t *server = NULL;
+    run_daemon(sock, &server);
+    keystone_security_context_t op = {
+        .tenant_id = TENANT,
+        .classification = KEYSTONE_CLASSIFICATION_TOP_SECRET,
+        .compartment_mask = UINT64_MAX,
+    };
+    keystoned_client_t *writer = keystoned_client_connect(sock);
+    keystoned_client_t *other = keystoned_client_connect(sock);
+    TEST_ASSERT(writer && other);
+    keystone_workflow_certification_t cert = {0};
+    cert.version = KEYSTONE_WORKFLOW_CERTIFICATION_VERSION;
+    memset(cert.source_id, 0x11, 32);
+    memset(cert.group_id, 0x22, 32);
+    memset(cert.history_id, 0x33, 32);
+    memset(cert.proof_digest, 0x44, 32);
+    cert.writer_epoch = cert.config_generation = cert.index_generation =
+        cert.principal_generation = 1;
+    cert.watermark = 1;
+    uint64_t watermark = 0;
+    TEST_ASSERT(keystoned_client_workflow_certify(writer, &op, &cert, &watermark)
+                == KEYSTONED_STATUS_DENIED);
+    TEST_ASSERT(keystoned_client_workflow_readiness(writer, &op, &cert, 1)
+                == KEYSTONED_STATUS_DENIED);
+    TEST_ASSERT(keystoned_client_workflow_publish_certified(writer, &op, &cert, &watermark)
+                == KEYSTONED_STATUS_DENIED);
+    keystoned_client_disconnect(other);
+    keystoned_client_disconnect(writer);
+    TEST_ASSERT(keystoned_server_bind_peer_principal(server, geteuid(), &op) == 0);
+    writer = keystoned_client_connect(sock);
+    other = keystoned_client_connect(sock);
+    TEST_ASSERT(writer && other);
+    TEST_ASSERT(keystoned_client_workflow_bind_history(writer, &op, cert.history_id,
+                                                       &watermark) == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_readiness(writer, &op, &cert, 1)
+                == KEYSTONED_STATUS_STALE_GEN);
+    keystone_uuid_t owner = uuid_from_tag(0xa0, 0);
+    keystone_workflow_event_t row = make_event(1, uuid_from_tag(1, 1), owner,
+                                              WF_TYPE_A, 10, 0, 0, 0);
+    TEST_ASSERT(keystoned_client_workflow_apply(writer, &op, 0, 1, &row, 1,
+                                                &watermark) == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_certify(writer, &op, &cert, &watermark)
+                == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &op, &cert, 1)
+                == KEYSTONED_STATUS_OK);
+    keystone_security_context_t claimed = op;
+    claimed.tenant_id++;
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &claimed, &cert, 1)
+                == KEYSTONED_STATUS_DENIED);
+    row = make_event(2, uuid_from_tag(1, 2), owner, WF_TYPE_A, 20, 0, 0, 0);
+    TEST_ASSERT(keystoned_client_workflow_stage(writer, &op, 1, 2, &row, 1,
+                                                &watermark) == KEYSTONED_STATUS_OK);
+    keystone_workflow_certification_t next = cert;
+    next.watermark = 2;
+    next.writer_epoch = 2;
+    TEST_ASSERT(keystoned_client_workflow_certify(other, &op, &next, &watermark)
+                == KEYSTONED_STATUS_CONFLICT);
+    TEST_ASSERT(keystoned_client_workflow_publish_certified(other, &op, &next, &watermark)
+                == KEYSTONED_STATUS_CONFLICT);
+    TEST_ASSERT(keystoned_client_workflow_publish_certified(writer, &op, &cert, &watermark)
+                == KEYSTONED_STATUS_CONFLICT);
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &op, &cert, 1)
+                == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_publish_certified(writer, &op, &next, &watermark)
+                == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(watermark == 2);
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &op, &next, 2)
+                == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &op, &cert, 1)
+                == KEYSTONED_STATUS_STALE_GEN);
+    TEST_ASSERT(keystoned_client_workflow_apply(writer, &op, 2, 3, NULL, 0,
+                                                &watermark) == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(keystoned_client_workflow_readiness(other, &op, &next, 2)
+                == KEYSTONED_STATUS_STALE_GEN);
+    keystoned_client_disconnect(other);
+    keystoned_client_disconnect(writer);
+    keystoned_server_stop(server);
+    keystoned_server_destroy(server);
+    unlink(sock);
+    printf("    [+] Certified IPC readiness, ownership, and invalidation verified.\n");
+}
+
 int main(void) {
     printf("=================================================================\n");
     printf("  KEYSTONE Workflow Candidate Index Tests\n");
@@ -1088,6 +1173,7 @@ int main(void) {
     test_ipc_requires_registered_principal();
     test_ipc_projection_and_paging();
     test_ipc_stage_ownership();
+    test_ipc_certified_replay();
 
     printf("=================================================================\n");
     printf("  ALL WORKFLOW CANDIDATE INDEX TESTS PASSED (100%% GREEN)\n");
