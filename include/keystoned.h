@@ -62,8 +62,16 @@ typedef enum {
     KEYSTONED_MSG_WORKFLOW_ABORT_STAGE_RESP = 73,
     KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_REQ = 74,
     KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_RESP = 75,
+    KEYSTONED_MSG_WORKFLOW_CERTIFY_REQ = 76,
+    KEYSTONED_MSG_WORKFLOW_CERTIFY_RESP = 77,
+    KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ = 78,
+    KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP = 79,
+    KEYSTONED_MSG_WORKFLOW_READINESS_REQ = 84,
+    KEYSTONED_MSG_WORKFLOW_READINESS_RESP = 85,
     KEYSTONED_MSG_DIRECTEYE_RECORD_GET_REQ = 80,
     KEYSTONED_MSG_DIRECTEYE_RECORD_GET_RESP = 81,
+    KEYSTONED_MSG_DIRECTEYE_LINKS_GET_REQ = 82,
+    KEYSTONED_MSG_DIRECTEYE_LINKS_GET_RESP = 83,
     KEYSTONED_MSG_ERROR               = 99
 } keystoned_msg_type_t;
 
@@ -89,6 +97,11 @@ typedef struct {
     uint32_t reserved;
     /* keystone_workflow_event_t events[count] follows */
 } keystoned_workflow_apply_req_t;
+
+typedef struct {
+    keystone_workflow_certification_t expected;
+    uint64_t required_watermark;
+} keystoned_workflow_readiness_req_t;
 
 typedef struct {
     keystone_workflow_page_t page;
@@ -227,6 +240,23 @@ int keystoned_server_workflow_publish(
     uint64_t* out_watermark
 );
 
+/* Caller validates upstream proof; IPC only accepts transport-bound principals. */
+int keystoned_server_workflow_certify(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_server_workflow_publish_certified(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_server_workflow_readiness(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* expected,
+    uint64_t required_watermark
+);
+
 int keystoned_server_workflow_abort_stage(
     keystoned_server_t* server,
     const keystone_security_context_t* sec_ctx,
@@ -288,6 +318,16 @@ int keystoned_client_directeye_record_get(
     size_t* payload_len
 );
 
+/* Authorized typed-v2 outgoing links: JSON {record_id,links,provenance}. */
+int keystoned_client_directeye_links_get(
+    keystoned_client_t* client,
+    const keystone_security_context_t* sec_ctx,
+    const char* record_id,
+    void* payload_out,
+    size_t payload_capacity,
+    size_t* payload_len
+);
+
 int keystoned_client_temporal_range(
     keystoned_client_t* client,
     const keystone_security_context_t* sec_ctx,
@@ -329,6 +369,22 @@ int keystoned_client_workflow_publish(
     const keystone_security_context_t* sec_ctx,
     uint64_t expected_target,
     uint64_t* out_watermark
+);
+
+int keystoned_client_workflow_certify(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_client_workflow_publish_certified(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_client_workflow_readiness(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* expected,
+    uint64_t required_watermark
 );
 
 int keystoned_client_workflow_abort_stage(

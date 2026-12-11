@@ -233,6 +233,39 @@ int keystoned_client_directeye_record_get(
     return (int)resp.status;
 }
 
+int keystoned_client_directeye_links_get(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const char* record_id, void* payload_out, size_t payload_capacity,
+    size_t* payload_len
+) {
+    if (payload_len) *payload_len = 0u;
+    if (!client || !sec_ctx || !record_id || !*record_id || !payload_len ||
+        strlen(record_id) > KEYSTONE_DIRECTEYE_RECORD_ID_MAX ||
+        (!payload_out && payload_capacity != 0u))
+        return KEYSTONED_STATUS_INVALID_ARG;
+    keystoned_msg_header_t resp;
+    void* payload = NULL;
+    size_t response_len = 0u;
+    int rc = client_send_recv(client, KEYSTONED_MSG_DIRECTEYE_LINKS_GET_REQ,
+        sec_ctx, record_id, strlen(record_id), &resp, &payload, &response_len);
+    if (rc != 0) return KEYSTONED_STATUS_SERVER_ERROR;
+    if (resp.msg_type != KEYSTONED_MSG_DIRECTEYE_LINKS_GET_RESP ||
+        (resp.status != KEYSTONED_STATUS_OK && response_len != 0u)) {
+        free(payload);
+        return KEYSTONED_STATUS_SERVER_ERROR;
+    }
+    if (resp.status == KEYSTONED_STATUS_OK) {
+        if (response_len > payload_capacity || !response_len || !payload_out) {
+            free(payload);
+            return KEYSTONED_STATUS_INVALID_ARG;
+        }
+        memcpy(payload_out, payload, response_len);
+        *payload_len = response_len;
+    }
+    free(payload);
+    return (int)resp.status;
+}
+
 int keystoned_client_temporal_range(
     keystoned_client_t* client,
     const keystone_security_context_t* sec_ctx,
@@ -438,6 +471,52 @@ int keystoned_client_workflow_publish(
         client, sec_ctx, KEYSTONED_MSG_WORKFLOW_PUBLISH_REQ,
         KEYSTONED_MSG_WORKFLOW_PUBLISH_RESP,
         &expected_target, sizeof(expected_target), out_watermark);
+}
+
+int keystoned_client_workflow_certify(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!certification) return -1;
+    return client_workflow_watermark_operation(
+        client, sec_ctx, KEYSTONED_MSG_WORKFLOW_CERTIFY_REQ,
+        KEYSTONED_MSG_WORKFLOW_CERTIFY_RESP,
+        certification, sizeof(*certification), out_watermark);
+}
+
+int keystoned_client_workflow_publish_certified(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!certification) return -1;
+    return client_workflow_watermark_operation(
+        client, sec_ctx, KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ,
+        KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP,
+        certification, sizeof(*certification), out_watermark);
+}
+
+int keystoned_client_workflow_readiness(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* expected,
+    uint64_t required_watermark
+) {
+    if (!client || !sec_ctx || !expected) return -1;
+    keystoned_workflow_readiness_req_t request = {0};
+    request.expected = *expected;
+    request.required_watermark = required_watermark;
+    keystoned_msg_header_t response;
+    void* payload = NULL;
+    size_t payload_len = 0;
+    int rc = client_send_recv(client, KEYSTONED_MSG_WORKFLOW_READINESS_REQ,
+                              sec_ctx, &request, sizeof(request),
+                              &response, &payload, &payload_len);
+    if (rc != 0) return -1;
+    free(payload);
+    if (response.msg_type != KEYSTONED_MSG_WORKFLOW_READINESS_RESP ||
+        payload_len != 0) return -1;
+    return (int)response.status;
 }
 
 int keystoned_client_workflow_abort_stage(

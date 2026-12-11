@@ -281,6 +281,7 @@ static uint32_t ksd_response_type(uint32_t request_type) {
     switch (request_type) {
         case KEYSTONED_MSG_EXACT_LOOKUP_REQ: return KEYSTONED_MSG_EXACT_LOOKUP_RESP;
         case KEYSTONED_MSG_DIRECTEYE_RECORD_GET_REQ: return KEYSTONED_MSG_DIRECTEYE_RECORD_GET_RESP;
+        case KEYSTONED_MSG_DIRECTEYE_LINKS_GET_REQ: return KEYSTONED_MSG_DIRECTEYE_LINKS_GET_RESP;
         case KEYSTONED_MSG_TEMPORAL_RANGE_REQ: return KEYSTONED_MSG_TEMPORAL_RANGE_RESP;
         case KEYSTONED_MSG_INGEST_REQ: return KEYSTONED_MSG_INGEST_RESP;
         case KEYSTONED_MSG_WORKFLOW_APPLY_REQ: return KEYSTONED_MSG_WORKFLOW_APPLY_RESP;
@@ -289,6 +290,9 @@ static uint32_t ksd_response_type(uint32_t request_type) {
         case KEYSTONED_MSG_WORKFLOW_BIND_HISTORY_REQ: return KEYSTONED_MSG_WORKFLOW_BIND_HISTORY_RESP;
         case KEYSTONED_MSG_WORKFLOW_STAGE_REQ: return KEYSTONED_MSG_WORKFLOW_STAGE_RESP;
         case KEYSTONED_MSG_WORKFLOW_PUBLISH_REQ: return KEYSTONED_MSG_WORKFLOW_PUBLISH_RESP;
+        case KEYSTONED_MSG_WORKFLOW_CERTIFY_REQ: return KEYSTONED_MSG_WORKFLOW_CERTIFY_RESP;
+        case KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ: return KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP;
+        case KEYSTONED_MSG_WORKFLOW_READINESS_REQ: return KEYSTONED_MSG_WORKFLOW_READINESS_RESP;
         case KEYSTONED_MSG_WORKFLOW_ABORT_STAGE_REQ: return KEYSTONED_MSG_WORKFLOW_ABORT_STAGE_RESP;
         case KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_REQ: return KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_RESP;
         default: return KEYSTONED_MSG_ERROR;
@@ -403,6 +407,54 @@ int keystoned_server_workflow_publish(
         server->workflow_index, expected_target));
     if (status == KEYSTONED_STATUS_OK)
         *out_watermark = keystone_workflow_index_watermark(server->workflow_index);
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return status;
+}
+
+int keystoned_server_workflow_certify(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!server || !sec_ctx || !certification || !out_watermark)
+        return KEYSTONED_STATUS_INVALID_ARG;
+    if (!ksd_workflow_operator(sec_ctx)) return KEYSTONED_STATUS_DENIED;
+    pthread_mutex_lock(&server->workflow_mutex);
+    int status = ksd_workflow_status(keystone_workflow_index_certify(
+        server->workflow_index, certification));
+    if (status == KEYSTONED_STATUS_OK)
+        *out_watermark = keystone_workflow_index_watermark(server->workflow_index);
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return status;
+}
+
+int keystoned_server_workflow_publish_certified(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!server || !sec_ctx || !certification || !out_watermark)
+        return KEYSTONED_STATUS_INVALID_ARG;
+    if (!ksd_workflow_operator(sec_ctx)) return KEYSTONED_STATUS_DENIED;
+    pthread_mutex_lock(&server->workflow_mutex);
+    int status = ksd_workflow_status(keystone_workflow_index_publish_certified(
+        server->workflow_index, certification));
+    if (status == KEYSTONED_STATUS_OK)
+        *out_watermark = keystone_workflow_index_watermark(server->workflow_index);
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return status;
+}
+
+int keystoned_server_workflow_readiness(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_t* expected,
+    uint64_t required_watermark
+) {
+    if (!server || !sec_ctx || !expected) return KEYSTONED_STATUS_INVALID_ARG;
+    if (!ksd_workflow_operator(sec_ctx)) return KEYSTONED_STATUS_DENIED;
+    pthread_mutex_lock(&server->workflow_mutex);
+    int status = ksd_workflow_status(keystone_workflow_index_check_readiness(
+        server->workflow_index, expected, required_watermark));
     pthread_mutex_unlock(&server->workflow_mutex);
     return status;
 }
@@ -828,6 +880,39 @@ static void handle_client(keystoned_server_t* server, int client_fd) {
                 break;
             }
 
+            case KEYSTONED_MSG_DIRECTEYE_LINKS_GET_REQ: {
+                resp_hdr.msg_type = KEYSTONED_MSG_DIRECTEYE_LINKS_GET_RESP;
+                size_t record_id_len = hdr.payload_len;
+                if (!record_id_len || record_id_len > KEYSTONE_DIRECTEYE_RECORD_ID_MAX ||
+                    memchr(payload, '\0', record_id_len) != NULL) {
+                    resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
+                    break;
+                }
+                char record_id[KEYSTONE_DIRECTEYE_RECORD_ID_MAX + 1u];
+                memcpy(record_id, payload, record_id_len);
+                record_id[record_id_len] = '\0';
+                uint8_t* record = malloc(256u * 1024u);
+                if (!record) { resp_hdr.status = KEYSTONED_STATUS_SERVER_ERROR; break; }
+                size_t record_len = 0u;
+                int status = keystoned_server_query_directeye_record(server, &effective_sec,
+                    record_id, record, 256u * 1024u, &record_len);
+                resp_hdr.status = (uint32_t)status;
+                if (status == KEYSTONED_STATUS_OK) {
+                    size_t links_len = 0u;
+                    resp_payload = malloc(256u * 1024u + 512u);
+                    if (!resp_payload || keystone_directeye_project_links(record, record_len,
+                            record_id, resp_payload, 256u * 1024u + 512u, &links_len) != 0) {
+                        free(resp_payload);
+                        resp_payload = NULL;
+                        resp_hdr.status = KEYSTONED_STATUS_SERVER_ERROR;
+                    } else {
+                        resp_len = (uint32_t)links_len;
+                    }
+                }
+                free(record);
+                break;
+            }
+
             case KEYSTONED_MSG_TEMPORAL_RANGE_REQ: {
                 if (hdr.payload_len < (2 * sizeof(keystone_hlc_t) + sizeof(uint32_t))) {
                     resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
@@ -987,6 +1072,61 @@ static void handle_client(keystoned_server_t* server, int client_fd) {
                     resp_payload = malloc(resp_len);
                     if (resp_payload) memcpy(resp_payload, &watermark, resp_len);
                 }
+                break;
+            }
+
+            case KEYSTONED_MSG_WORKFLOW_CERTIFY_REQ:
+            case KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ: {
+                int publishing = hdr.msg_type == KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ;
+                resp_hdr.msg_type = publishing ? KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP
+                                               : KEYSTONED_MSG_WORKFLOW_CERTIFY_RESP;
+                if (!trusted_binding) {
+                    resp_hdr.status = KEYSTONED_STATUS_DENIED;
+                    break;
+                }
+                if (hdr.payload_len != sizeof(keystone_workflow_certification_t)) {
+                    resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
+                    break;
+                }
+                keystone_workflow_certification_t cert;
+                memcpy(&cert, payload, sizeof(cert));
+                uint64_t watermark = 0;
+                pthread_mutex_lock(&server->workflow_stage_owner_mutex);
+                if (publishing ? server->workflow_stage_owner_fd != client_fd
+                               : server->workflow_stage_owner_fd != -1) {
+                    resp_hdr.status = KEYSTONED_STATUS_CONFLICT;
+                } else {
+                    resp_hdr.status = publishing
+                        ? keystoned_server_workflow_publish_certified(
+                            server, &effective_sec, &cert, &watermark)
+                        : keystoned_server_workflow_certify(
+                            server, &effective_sec, &cert, &watermark);
+                    if (publishing && resp_hdr.status == KEYSTONED_STATUS_OK)
+                        server->workflow_stage_owner_fd = -1;
+                }
+                pthread_mutex_unlock(&server->workflow_stage_owner_mutex);
+                if (resp_hdr.status == KEYSTONED_STATUS_OK) {
+                    resp_len = sizeof(watermark);
+                    resp_payload = malloc(resp_len);
+                    if (resp_payload) memcpy(resp_payload, &watermark, resp_len);
+                }
+                break;
+            }
+
+            case KEYSTONED_MSG_WORKFLOW_READINESS_REQ: {
+                resp_hdr.msg_type = KEYSTONED_MSG_WORKFLOW_READINESS_RESP;
+                if (!trusted_binding) {
+                    resp_hdr.status = KEYSTONED_STATUS_DENIED;
+                    break;
+                }
+                if (hdr.payload_len != sizeof(keystoned_workflow_readiness_req_t)) {
+                    resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
+                    break;
+                }
+                keystoned_workflow_readiness_req_t req;
+                memcpy(&req, payload, sizeof(req));
+                resp_hdr.status = keystoned_server_workflow_readiness(
+                    server, &effective_sec, &req.expected, req.required_watermark);
                 break;
             }
 

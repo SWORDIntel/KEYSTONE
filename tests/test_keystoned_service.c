@@ -333,7 +333,15 @@ static void test_directeye_daemon_query_path(void) {
     TEST_ASSERT(snprintf(socket_path, sizeof(socket_path), "%s/keystoned.sock", root) > 0);
     keystone_publication_t* publication = keystone_publication_create(publication_path);
     TEST_ASSERT(publication != NULL);
-    const char record[] = "{\"payload\":\"through-daemon\"}";
+    const char record[] =
+        "{\"schema_version\":2,\"record_type\":\"dataset\",\"data\":{\"private\":\"through-daemon\"},"
+        "\"links\":[{\"relation\":\"in_catalog\",\"target_type\":\"catalog\",\"target_id\":\"dq2_catalog_"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],"
+        "\"provenance\":{\"source_ref\":\"fixture:links\",\"mapping_version\":\"1\"}}";
+    const char expected_links[] =
+        "{\"record_id\":\"asset-daemon\",\"links\":[{\"relation\":\"in_catalog\",\"target_type\":"
+        "\"catalog\",\"target_id\":\"dq2_catalog_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],"
+        "\"provenance\":{\"source_ref\":\"fixture:links\",\"mapping_version\":\"1\"}}";
     keystone_directeye_event_t event = {
         .operation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         .record_id = "asset-daemon",
@@ -364,23 +372,55 @@ static void test_directeye_daemon_query_path(void) {
         .tenant_id = 77u, .classification = KEYSTONE_CLASSIFICATION_SECRET,
         .compartment_mask = 2u
     };
-    char payload[128];
+    char payload[512];
     size_t payload_len = 0u;
     TEST_ASSERT(keystoned_client_directeye_record_get(client, &allowed, "asset-daemon",
         payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_OK);
     TEST_ASSERT(payload_len == sizeof(record) - 1u && memcmp(payload, record, payload_len) == 0);
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &allowed, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_OK);
+    TEST_ASSERT(payload_len == sizeof(expected_links) - 1u &&
+        memcmp(payload, expected_links, payload_len) == 0);
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &allowed, "asset-daemon",
+        payload, 8u, &payload_len) == KEYSTONED_STATUS_INVALID_ARG && payload_len == 0u);
+    const char duplicate[] = "{\"schema_version\":2,\"links\":[],\"links\":[],\"provenance\":{}}";
+    TEST_ASSERT(keystone_directeye_project_links(duplicate, sizeof(duplicate) - 1u,
+        "asset-daemon", payload, sizeof(payload), &payload_len) != 0 && payload_len == 0u);
+    const char malformed[] = "{\"schema_version\":2,\"links\":[{\"type\":}],\"provenance\":{}}";
+    TEST_ASSERT(keystone_directeye_project_links(malformed, sizeof(malformed) - 1u,
+        "asset-daemon", payload, sizeof(payload), &payload_len) != 0 && payload_len == 0u);
+    const char nested_duplicate[] =
+        "{\"schema_version\":2,\"links\":[{\"type\":\"a\",\"type\":\"b\"}],\"provenance\":{}}";
+    TEST_ASSERT(keystone_directeye_project_links(nested_duplicate, sizeof(nested_duplicate) - 1u,
+        "asset-daemon", payload, sizeof(payload), &payload_len) != 0 && payload_len == 0u);
+    const char legacy[] = "{\"payload\":\"through-daemon\"}";
+    TEST_ASSERT(keystone_directeye_project_links(legacy, sizeof(legacy) - 1u,
+        "asset-daemon", payload, sizeof(payload), &payload_len) != 0 && payload_len == 0u);
     keystone_security_context_t denied = allowed;
     denied.classification = KEYSTONE_CLASSIFICATION_OPS;
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &denied, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND && payload_len == 0u);
     TEST_ASSERT(keystoned_client_directeye_record_get(client, &denied, "asset-daemon",
         payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND);
     denied = allowed;
     denied.tenant_id = 78u;
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &denied, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND && payload_len == 0u);
     TEST_ASSERT(keystoned_client_directeye_record_get(client, &denied, "asset-daemon",
         payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND);
     denied = allowed;
     denied.compartment_mask = 0u;
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &denied, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND && payload_len == 0u);
     TEST_ASSERT(keystoned_client_directeye_record_get(client, &denied, "asset-daemon",
         payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND);
+    TEST_ASSERT(keystoned_client_bind_principal(client, &allowed) == 0);
+    denied = allowed;
+    denied.tenant_id = 78u;
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &denied, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_DENIED && payload_len == 0u);
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &allowed, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_OK);
     keystone_directeye_event_t deletion = event;
     deletion.operation_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     deletion.source_generation = 2u;
@@ -391,6 +431,8 @@ static void test_directeye_daemon_query_path(void) {
     TEST_ASSERT(keystone_directeye_project_page(publication, stage_path, &deletion, 1u, 2u, 77u) == 0);
     TEST_ASSERT(keystoned_client_directeye_record_get(client, &allowed, "asset-daemon",
         payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND);
+    TEST_ASSERT(keystoned_client_directeye_links_get(client, &allowed, "asset-daemon",
+        payload, sizeof(payload), &payload_len) == KEYSTONED_STATUS_NOT_FOUND && payload_len == 0u);
     keystoned_client_disconnect(client);
     keystoned_server_destroy(server);
     keystone_publication_destroy(publication);
