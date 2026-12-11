@@ -534,6 +534,21 @@ for art in "${REQUIRED_ARTIFACTS[@]}"; do
         exit 1
     fi
 done
+
+verify_client_export() {
+    local library="$1"
+    local symbol="keystoned_client_directeye_links_get"
+    if ! command -v nm >/dev/null 2>&1; then
+        echo "[ERROR] Cannot verify ${symbol}: 'nm' is unavailable." >&2
+        return 1
+    fi
+    if ! nm -D --defined-only "$library" |
+         awk -v symbol="$symbol" '$NF == symbol && $(NF-1) ~ /^[TW]$/ { found=1 } END { exit !found }'; then
+        echo "[ERROR] Required dynamic export '${symbol}' missing from '${library}'; refusing to install stale KEYSTONE library." >&2
+        return 1
+    fi
+}
+verify_client_export "${ROOT_DIR}/libkeystone.so"
 echo "  [✓] Compilation completed successfully."
 
 # ── Step 5: Install Binaries, Shared Libraries and Headers into PREFIX ───────
@@ -581,11 +596,26 @@ safe_install() {
 echo "  • Installing shared libraries..."
 safe_install 755 "${ROOT_DIR}/libkeystone.so" "${PREFIX}/lib/libkeystone.so"
 safe_install 755 "${ROOT_DIR}/libkeystone.so" "${PREFIX}/bin/libkeystone.so"
+verify_client_export "${PREFIX}/lib/libkeystone.so"
+verify_client_export "${PREFIX}/bin/libkeystone.so"
 
 if [ -f "${ROOT_DIR}/cuda/libkeystone_cuda.so" ]; then
     $SUDO install -d -m 755 "${PREFIX}/cuda"
     safe_install 755 "${ROOT_DIR}/cuda/libkeystone_cuda.so" "${PREFIX}/cuda/libkeystone_cuda.so"
-    safe_install 755 "${ROOT_DIR}/cuda/libkeystone_cuda.so" "${PREFIX}/lib/libkeystone_cuda.so"
+
+    # Keep the real ELF versioned; ldconfig expects the unversioned linker
+    # name and SONAME name to point at the versioned shared object.
+    local_cuda_version="1.0.0"
+    local_cuda_real="${PREFIX}/lib/libkeystone_cuda.so.${local_cuda_version}"
+    safe_install 755 "${ROOT_DIR}/cuda/libkeystone_cuda.so" "$local_cuda_real"
+    for cuda_link in "${PREFIX}/lib/libkeystone_cuda.so.1" "${PREFIX}/lib/libkeystone_cuda.so"; do
+        if [ -e "$cuda_link" ] || [ -L "$cuda_link" ]; then
+            backup_if_exists "$cuda_link"
+            $SUDO rm -f "$cuda_link"
+        fi
+    done
+    $SUDO ln -s "libkeystone_cuda.so.${local_cuda_version}" "${PREFIX}/lib/libkeystone_cuda.so.1"
+    $SUDO ln -s "libkeystone_cuda.so.1" "${PREFIX}/lib/libkeystone_cuda.so"
 fi
 
 # Install CLI binaries
