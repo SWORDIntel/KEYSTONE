@@ -68,6 +68,12 @@ typedef enum {
     KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP = 79,
     KEYSTONED_MSG_WORKFLOW_READINESS_REQ = 84,
     KEYSTONED_MSG_WORKFLOW_READINESS_RESP = 85,
+    KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_REQ = 86,
+    KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_RESP = 87,
+    KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_REQ = 88,
+    KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_RESP = 89,
+    KEYSTONED_MSG_WORKFLOW_READINESS_V2_REQ = 90,
+    KEYSTONED_MSG_WORKFLOW_READINESS_V2_RESP = 91,
     KEYSTONED_MSG_DIRECTEYE_RECORD_GET_REQ = 80,
     KEYSTONED_MSG_DIRECTEYE_RECORD_GET_RESP = 81,
     KEYSTONED_MSG_DIRECTEYE_LINKS_GET_REQ = 82,
@@ -102,6 +108,11 @@ typedef struct {
     keystone_workflow_certification_t expected;
     uint64_t required_watermark;
 } keystoned_workflow_readiness_req_t;
+
+typedef struct {
+    keystone_workflow_certification_v2_t expected;
+    uint64_t required_watermark;
+} keystoned_workflow_readiness_v2_req_t;
 
 typedef struct {
     keystone_workflow_page_t page;
@@ -165,6 +176,15 @@ int keystoned_server_workflow_bind_history(
 );
 
 keystoned_server_t* keystoned_server_create(const keystoned_config_t* config);
+/* Separate v2 provisioning preserves the v1 config ABI. Call once before
+ * server_start; checkpoint path/key are owner-private and supplied outside IPC.
+ * The provider context must remain valid for the server's lifetime. A failed
+ * restore leaves v2 disabled and returns -1. */
+int keystoned_server_configure_workflow_v2(
+    keystoned_server_t* server, const char* checkpoint_path,
+    const uint8_t secret_key[32],
+    keystone_workflow_source_proof_v2_fn source_proof, void* context
+);
 void keystoned_server_destroy(keystoned_server_t* server);
 
 int keystoned_server_start(keystoned_server_t* server);
@@ -257,6 +277,16 @@ int keystoned_server_workflow_readiness(
     uint64_t required_watermark
 );
 
+int keystoned_server_workflow_certify_v2(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    int publish_stage, uint64_t* out_watermark
+);
+int keystoned_server_workflow_readiness_v2(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* expected,
+    uint64_t required_watermark
+);
 int keystoned_server_workflow_abort_stage(
     keystoned_server_t* server,
     const keystone_security_context_t* sec_ctx,
@@ -387,6 +417,21 @@ int keystoned_client_workflow_readiness(
     uint64_t required_watermark
 );
 
+int keystoned_client_workflow_certify_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_client_workflow_publish_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    uint64_t* out_watermark
+);
+int keystoned_client_workflow_readiness_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* expected,
+    uint64_t required_watermark
+);
 int keystoned_client_workflow_abort_stage(
     keystoned_client_t* client,
     const keystone_security_context_t* sec_ctx,

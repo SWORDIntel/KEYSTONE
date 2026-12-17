@@ -17,6 +17,8 @@ The root [README](../README.md) is intentionally written as a high-level introdu
 | [INTEGRATION.md](INTEGRATION.md) | Embedding KEYSTONE into another application, CITADEL control plane, or data pipeline. |
 | [aimem-vector.md](aimem-vector.md) | Experimental, candidate-only AIMEM vector API and its QIHSE authorization/integration boundary; not connected to the live AIMEM service. |
 | [Certified workflow replay](technical/certified-workflow-replay.md) | Generic v1 certification and volatile IPC readiness; optional local C checkpoint save and recovery. |
+| [Federated workflow v2](technical/certified-workflow-replay-v2.md) | Separate optional QCF1/QOR1 source-proof contract and v2 IPC; no provisioned production provider. |
+| [Offline local workflow v6 API](technical/certified-workflow-replay-local-v6.md) | Bounded QLP2 projection, pinned-provider callback, metadata-only checkpoint, exact inspection and explicit recovery; never serving authority. |
 | [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) | Current measurement rules, calibration benchmarks, and throughput proofs. |
 | [ACCELERATOR_CONTRACT.md](ACCELERATOR_CONTRACT.md) | Requirements a GPU/NPU/AMX accelerator backend must satisfy before it is treated as supported. |
 | [TELEMETRY_PROCESSOR.md](TELEMETRY_PROCESSOR.md) | Streaming telemetry processor implementation and usage. |

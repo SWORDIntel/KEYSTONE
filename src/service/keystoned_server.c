@@ -95,6 +95,10 @@ struct keystoned_server {
     /* A staged replay belongs to one authenticated socket connection. */
     pthread_mutex_t workflow_stage_owner_mutex;
     int workflow_stage_owner_fd;
+    char* workflow_v2_checkpoint_path;
+    uint8_t workflow_v2_checkpoint_key[32];
+    keystone_workflow_source_proof_v2_fn workflow_v2_source_proof;
+    void* workflow_v2_source_context;
 
     int security_audit_enabled;
     keystone_publication_t* directeye_publication;
@@ -156,6 +160,55 @@ keystoned_server_t* keystoned_server_create(const keystoned_config_t* config) {
     return srv;
 }
 
+int keystoned_server_configure_workflow_v2(
+    keystoned_server_t* server, const char* checkpoint_path,
+    const uint8_t secret_key[32],
+    keystone_workflow_source_proof_v2_fn source_proof, void* context
+) {
+    if (!server || !checkpoint_path || !*checkpoint_path || !secret_key || !source_proof ||
+        !server->workflow_index || atomic_load(&server->running)) return -1;
+    uint8_t key_nonzero = 0;
+    for (size_t i = 0; i < 32; ++i) key_nonzero |= secret_key[i];
+    if (!key_nonzero) return -1;
+    pthread_mutex_lock(&server->workflow_mutex);
+    if (server->workflow_v2_checkpoint_path ||
+        keystone_workflow_index_watermark(server->workflow_index) != 0) {
+        pthread_mutex_unlock(&server->workflow_mutex);
+        return -1;
+    }
+    char* saved_path = strdup(checkpoint_path);
+    if (!saved_path) {
+        pthread_mutex_unlock(&server->workflow_mutex);
+        return -1;
+    }
+    struct stat checkpoint;
+    keystone_workflow_index_t* restored = NULL;
+    if (lstat(saved_path, &checkpoint) == 0) {
+        if (keystone_workflow_index_load(saved_path, &restored) != KEYSTONE_WORKFLOW_OK ||
+            keystone_workflow_index_unseal_v2(restored, secret_key,
+                source_proof, context) != KEYSTONE_WORKFLOW_OK) {
+            keystone_workflow_index_destroy(restored);
+            free(saved_path);
+            pthread_mutex_unlock(&server->workflow_mutex);
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        free(saved_path);
+        pthread_mutex_unlock(&server->workflow_mutex);
+        return -1;
+    }
+    if (restored) {
+        keystone_workflow_index_destroy(server->workflow_index);
+        server->workflow_index = restored;
+    }
+    server->workflow_v2_checkpoint_path = saved_path;
+    memcpy(server->workflow_v2_checkpoint_key, secret_key, 32);
+    server->workflow_v2_source_proof = source_proof;
+    server->workflow_v2_source_context = context;
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return 0;
+}
+
 void keystoned_server_destroy(keystoned_server_t* server) {
     if (!server) return;
 
@@ -178,6 +231,8 @@ void keystoned_server_destroy(keystoned_server_t* server) {
         keystone_federation_ingest_destroy(server->ingest_pipeline);
     }
     keystone_workflow_index_destroy(server->workflow_index);
+    free(server->workflow_v2_checkpoint_path);
+    memset(server->workflow_v2_checkpoint_key, 0, sizeof(server->workflow_v2_checkpoint_key));
 
     pthread_rwlock_destroy(&server->gen_rwlock);
     pthread_mutex_destroy(&server->clients_mutex);
@@ -293,6 +348,9 @@ static uint32_t ksd_response_type(uint32_t request_type) {
         case KEYSTONED_MSG_WORKFLOW_CERTIFY_REQ: return KEYSTONED_MSG_WORKFLOW_CERTIFY_RESP;
         case KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_REQ: return KEYSTONED_MSG_WORKFLOW_PUBLISH_CERTIFIED_RESP;
         case KEYSTONED_MSG_WORKFLOW_READINESS_REQ: return KEYSTONED_MSG_WORKFLOW_READINESS_RESP;
+        case KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_REQ: return KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_RESP;
+        case KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_REQ: return KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_RESP;
+        case KEYSTONED_MSG_WORKFLOW_READINESS_V2_REQ: return KEYSTONED_MSG_WORKFLOW_READINESS_V2_RESP;
         case KEYSTONED_MSG_WORKFLOW_ABORT_STAGE_REQ: return KEYSTONED_MSG_WORKFLOW_ABORT_STAGE_RESP;
         case KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_REQ: return KEYSTONED_MSG_WORKFLOW_STAGE_WATERMARK_RESP;
         default: return KEYSTONED_MSG_ERROR;
@@ -455,6 +513,47 @@ int keystoned_server_workflow_readiness(
     pthread_mutex_lock(&server->workflow_mutex);
     int status = ksd_workflow_status(keystone_workflow_index_check_readiness(
         server->workflow_index, expected, required_watermark));
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return status;
+}
+
+int keystoned_server_workflow_certify_v2(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    int publish_stage, uint64_t* out_watermark
+) {
+    if (!server || !sec_ctx || !certification || !out_watermark)
+        return KEYSTONED_STATUS_INVALID_ARG;
+    if (!ksd_workflow_operator(sec_ctx)) return KEYSTONED_STATUS_DENIED;
+    if (!server->workflow_v2_source_proof || !server->workflow_v2_checkpoint_path)
+        return KEYSTONED_STATUS_STALE_GEN;
+    pthread_mutex_lock(&server->workflow_mutex);
+    int status = ksd_workflow_status(keystone_workflow_index_certify_v2(
+        server->workflow_index, certification, server->workflow_v2_source_proof,
+        server->workflow_v2_source_context, publish_stage));
+    if (status == KEYSTONED_STATUS_OK)
+        status = ksd_workflow_status(keystone_workflow_index_save_authenticated(
+            server->workflow_index, server->workflow_v2_checkpoint_path,
+            server->workflow_v2_checkpoint_key));
+    if (status == KEYSTONED_STATUS_OK)
+        *out_watermark = keystone_workflow_index_watermark(server->workflow_index);
+    pthread_mutex_unlock(&server->workflow_mutex);
+    return status;
+}
+
+int keystoned_server_workflow_readiness_v2(
+    keystoned_server_t* server, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* expected,
+    uint64_t required_watermark
+) {
+    if (!server || !sec_ctx || !expected) return KEYSTONED_STATUS_INVALID_ARG;
+    if (!ksd_workflow_operator(sec_ctx)) return KEYSTONED_STATUS_DENIED;
+    if (!server->workflow_v2_source_proof || !server->workflow_v2_checkpoint_path)
+        return KEYSTONED_STATUS_STALE_GEN;
+    pthread_mutex_lock(&server->workflow_mutex);
+    int status = ksd_workflow_status(keystone_workflow_index_readiness_v2(
+        server->workflow_index, expected, required_watermark,
+        server->workflow_v2_source_proof, server->workflow_v2_source_context));
     pthread_mutex_unlock(&server->workflow_mutex);
     return status;
 }
@@ -1110,6 +1209,60 @@ static void handle_client(keystoned_server_t* server, int client_fd) {
                     resp_payload = malloc(resp_len);
                     if (resp_payload) memcpy(resp_payload, &watermark, resp_len);
                 }
+                break;
+            }
+
+            case KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_REQ:
+            case KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_REQ: {
+                int publishing = hdr.msg_type == KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_REQ;
+                resp_hdr.msg_type = publishing ? KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_RESP
+                                               : KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_RESP;
+                if (!trusted_binding) {
+                    resp_hdr.status = KEYSTONED_STATUS_DENIED;
+                    break;
+                }
+                if (hdr.payload_len != sizeof(keystone_workflow_certification_v2_t)) {
+                    resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
+                    break;
+                }
+                keystone_workflow_certification_v2_t cert;
+                memcpy(&cert, payload, sizeof(cert));
+                uint64_t watermark = 0;
+                pthread_mutex_lock(&server->workflow_stage_owner_mutex);
+                if (publishing ? server->workflow_stage_owner_fd != client_fd
+                               : server->workflow_stage_owner_fd != -1) {
+                    resp_hdr.status = KEYSTONED_STATUS_CONFLICT;
+                } else {
+                    resp_hdr.status = keystoned_server_workflow_certify_v2(
+                        server, &effective_sec, &cert, publishing, &watermark);
+                    if (publishing &&
+                        (resp_hdr.status == KEYSTONED_STATUS_OK ||
+                         keystone_workflow_index_stage_watermark(server->workflow_index) == 0))
+                        server->workflow_stage_owner_fd = -1;
+                }
+                pthread_mutex_unlock(&server->workflow_stage_owner_mutex);
+                if (resp_hdr.status == KEYSTONED_STATUS_OK) {
+                    resp_len = sizeof(watermark);
+                    resp_payload = malloc(resp_len);
+                    if (resp_payload) memcpy(resp_payload, &watermark, resp_len);
+                }
+                break;
+            }
+
+            case KEYSTONED_MSG_WORKFLOW_READINESS_V2_REQ: {
+                resp_hdr.msg_type = KEYSTONED_MSG_WORKFLOW_READINESS_V2_RESP;
+                if (!trusted_binding) {
+                    resp_hdr.status = KEYSTONED_STATUS_DENIED;
+                    break;
+                }
+                if (hdr.payload_len != sizeof(keystoned_workflow_readiness_v2_req_t)) {
+                    resp_hdr.status = KEYSTONED_STATUS_INVALID_ARG;
+                    break;
+                }
+                keystoned_workflow_readiness_v2_req_t req;
+                memcpy(&req, payload, sizeof(req));
+                resp_hdr.status = keystoned_server_workflow_readiness_v2(
+                    server, &effective_sec, &req.expected, req.required_watermark);
                 break;
             }
 

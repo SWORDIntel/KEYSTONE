@@ -13,6 +13,7 @@ extern "C" {
 #define KEYSTONE_WORKFLOW_BATCH_MAX 4096u
 #define KEYSTONE_WORKFLOW_HISTORY_ID_SIZE 32u
 #define KEYSTONE_WORKFLOW_CERTIFICATION_VERSION 1u
+#define KEYSTONE_WORKFLOW_CERTIFICATION_V2_VERSION 2u
 
 typedef struct keystone_workflow_index keystone_workflow_index_t;
 
@@ -31,6 +32,29 @@ typedef struct {
     uint64_t principal_generation;
     uint64_t watermark;
 } keystone_workflow_certification_t;
+
+/* V2 is independent of v1: its source fields must come from a trusted,
+ * independently provisioned live source-proof provider, not an IPC request. */
+typedef struct {
+    keystone_workflow_certification_t base; /* version = 2; 176-byte v1 layout */
+    uint8_t prefix_digest[32];       /* Canonical QIHSE committed prefix. */
+    uint8_t qcf1_frame_hash[32];      /* Signed QCF1 frame: sealed publication audit / current nonce. */
+    uint8_t qor1_tip_hash[32];        /* Canonical QOR1 claim/current tip. */
+    uint8_t materialized_digest[32];  /* Canonical KEYSTONE candidate rows. */
+    uint64_t workflow_global_index;
+    uint64_t replay_index;
+    uint64_t origin_tip_index; /* Verified current QOR1 commit == QIHSE tip. */
+} keystone_workflow_certification_v2_t;
+
+/* Must independently query and verify current QIHSE source and principal;
+ * return zero and fill all fields only for fresh, unrevoked proof. Verify a
+ * fresh nonce-bound signed QCF1 challenge, independently protected current
+ * QIHSE tip, and QOR1 claim.commit_index == tip; verify enrollment/principal
+ * generation. Each new frame hash must be independent of the saved frame.
+ * Never copy
+ * caller-provided bytes. Absent/unavailable provider always denies readiness. */
+typedef int (*keystone_workflow_source_proof_v2_fn)(
+    void *context, keystone_workflow_certification_v2_t *out);
 
 typedef enum {
     KEYSTONE_WORKFLOW_OK = 0,
@@ -151,6 +175,12 @@ keystone_workflow_result_t keystone_workflow_index_bind_history(
     const uint8_t identity[KEYSTONE_WORKFLOW_HISTORY_ID_SIZE]);
 int keystone_workflow_index_history_verified(keystone_workflow_index_t *index);
 
+/* Permanently mark a fresh, empty index as offline syntax-only. Its candidates
+ * remain queryable but cannot be certified, sealed or saved as a readiness
+ * source. An in-process misuse guard, NOT authentication or a source proof. */
+keystone_workflow_result_t keystone_workflow_index_mark_offline_untrusted(
+    keystone_workflow_index_t *index);
+
 /* Convenience for a single event at exactly watermark+1. */
 keystone_workflow_result_t keystone_workflow_index_ingest(
     keystone_workflow_index_t *index, const keystone_workflow_event_t *event);
@@ -198,6 +228,26 @@ keystone_workflow_result_t keystone_workflow_index_check_readiness(
     keystone_workflow_index_t *index,
     const keystone_workflow_certification_t *expected,
     uint64_t required_watermark);
+/* V2 publishes only after fresh independent proof and an exact local row
+ * digest. The provider is called on each publish, readiness and restore. */
+keystone_workflow_result_t keystone_workflow_index_certify_v2(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_v2_t *requested,
+    keystone_workflow_source_proof_v2_fn source_proof, void *context,
+    int publish_stage);
+keystone_workflow_result_t keystone_workflow_index_readiness_v2(
+    keystone_workflow_index_t *index,
+    const keystone_workflow_certification_v2_t *expected,
+    uint64_t required_watermark,
+    keystone_workflow_source_proof_v2_fn source_proof, void *context);
+keystone_workflow_result_t keystone_workflow_index_unseal_v2(
+    keystone_workflow_index_t *index,
+    const uint8_t secret_key[32],
+    keystone_workflow_source_proof_v2_fn source_proof, void *context);
+/* Compute the deterministic domain-separated digest of sorted candidate rows
+ * and replay watermark, for a trusted source projector to compare externally. */
+keystone_workflow_result_t keystone_workflow_index_materialized_digest_v2(
+    keystone_workflow_index_t *index, int staged, uint8_t out[32]);
 keystone_workflow_result_t keystone_workflow_index_abort_stage(
     keystone_workflow_index_t *index);
 /* Zero if no stage exists or its history is unverified. */

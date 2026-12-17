@@ -7,7 +7,7 @@ KEYSTONE keeps metadata-only candidate entries. The source system remains the au
 
 ## C API
 
-`include/keystone_workflow_index.h` defines `keystone_workflow_certification_t`. Initialize the struct to zero, set `version` to 1, and set nonzero `source_id`, `group_id`, `history_id`, `proof_digest`, `writer_epoch`, `config_generation`, `index_generation`, and `principal_generation`. The `history_id` must match the index's existing history binding. Set `watermark` to the *complete* committed prefix verified by the caller. Future certificates on the same index cannot decrease the four generation/epoch counters or switch source/group identity.
+`include/keystone_workflow_index.h` defines `keystone_workflow_certification_t`. Initialize the struct to zero, set `version` to 1, and set nonzero `source_id`, `group_id`, `history_id`, `proof_digest`, `writer_epoch`, `config_generation`, `index_generation`, and `principal_generation`. The `history_id` must match the index's existing history binding. Set `watermark` to the *complete* committed prefix verified by the caller. Future certificates on the same index cannot decrease the four generation/epoch counters or switch source/group identity. Recertification at the same watermark must retain the exact `proof_digest`; rotating epochs cannot relabel an unchanged indexed prefix with a different digest.
 
 - `keystone_workflow_index_certify(index, &cert)` binds the already published prefix at exactly `cert.watermark`. It rejects an active stage.
 - `keystone_workflow_index_publish_certified(index, &cert)` atomically publishes the staged entries, watermark and certificate only when the stage ends at `cert.watermark`.

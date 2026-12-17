@@ -11,7 +11,7 @@ CC      := gcc
 MARCH   ?=
 KEYSTONE_ARCH_FLAGS ?=
 CFLAGS  := -O3 $(KEYSTONE_ARCH_FLAGS) $(if $(strip $(MARCH)),-march=$(MARCH)) -fPIC -Wall -Wextra -Werror=implicit-function-declaration -I./include
-LDFLAGS := -lm -ldl
+LDFLAGS := -lm -ldl -lcrypto
 # Track header dependencies for every C object; .d files are written beside .o.
 CFLAGS  += -MMD -MP
 
@@ -396,7 +396,7 @@ endif
 SRC     += src/dsmil_hash_indexer.c src/dsmil_dirty_parser.c src/dsmil_model_bridge.c src/dsmil_micro_model.c src/keystone_trigram.c \
            src/keystone_fabric.c src/federation/keystone_federation_ingest.c src/federation/keystone_directeye.c src/federation/keystone_directeye_json.c \
            src/federation/keystone_exact_index.c src/temporal/keystone_temporal_index.c \
-           src/service/keystone_workflow_index.c src/service/keystoned_server.c src/service/keystoned_client.c \
+           src/service/keystone_workflow_index.c src/service/keystone_workflow_qlp2.c src/service/keystone_workflow_local.c src/service/keystoned_server.c src/service/keystoned_client.c \
            src/topology/keystone_topology_index.c src/query/keystone_hybrid_planner.c \
            src/query/keystone_aimem_vector.c \
            src/telemetry/keystone_telemetry_engine.c src/incident/keystone_incident_engine.c \
@@ -414,6 +414,7 @@ TEST_SRC += tests/test_keystone_fabric.c tests/test_cuda_backend.c tests/test_fe
             tests/test_workflow_projector_reader.c \
             tests/test_workflow_adversarial_gates.c \
             tests/test_workflow_checkpoint_recovery.c tests/test_workflow_certified_replay.c \
+            tests/test_workflow_v2.c tests/test_workflow_qlp2.c tests/test_workflow_local.c \
             tests/test_aimem_vector.c
 TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_envelope bin/test_persistence_fuzz bin/test_federation_transport bin/test_bootstrap bin/test_manifest bin/test_custody_manifest \
             bin/test_exact_temporal_index bin/test_keystoned_service \
@@ -423,6 +424,7 @@ TEST_BIN += bin/test_keystone_fabric bin/test_cuda_backend bin/test_federation_e
             bin/test_workflow_projector_reader \
             bin/test_workflow_adversarial_gates \
             bin/test_workflow_checkpoint_recovery bin/test_workflow_certified_replay \
+            bin/test_workflow_v2 bin/test_workflow_qlp2 bin/test_workflow_local \
             bin/test_aimem_vector
 
 OBJS    := $(SRC:.c=.o)
@@ -503,7 +505,7 @@ run-tests: check
 # the CUDA hardware-in-the-loop test (needs the nvcc-built backend; its
 # fallback contracts are covered by the native check run).
 SAN_TEST_SRC := $(filter-out tests/test_fortran_%.c tests/test_cuda_backend.c,$(TEST_SRC))
-SAN_LDFLAGS := -lm -ldl -lpthread $(TAR_ZST_LDFLAGS)
+SAN_LDFLAGS := -lm -ldl -lcrypto -lpthread $(TAR_ZST_LDFLAGS)
 
 asan valgrind: | bin
 	@./scripts/run_sanitizers.sh $(@) "$(CC)" "$(TAR_ZST_CFLAGS)" "$(SAN_LDFLAGS)" $(SRC) $(SAN_TEST_SRC)
@@ -636,6 +638,15 @@ bin/test_workflow_checkpoint_recovery: $(OBJS) $(FORTRAN_OBJ) tests/test_workflo
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_workflow_certified_replay: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_certified_replay.o | bin
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+bin/test_workflow_v2: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_v2.o | bin
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+bin/test_workflow_qlp2: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_qlp2.o | bin
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+bin/test_workflow_local: $(OBJS) $(FORTRAN_OBJ) tests/test_workflow_local.o | bin
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 bin/test_aimem_vector: src/query/keystone_aimem_vector.o tests/test_aimem_vector.o | bin

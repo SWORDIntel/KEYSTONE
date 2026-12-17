@@ -88,6 +88,11 @@ static void test_binding_and_transitions(void) {
     changed = cert;
     changed.writer_epoch = 0;
     TEST_ASSERT(keystone_workflow_index_certify(ix, &changed) == KEYSTONE_WORKFLOW_BAD_ARGUMENT);
+    changed = cert;
+    changed.proof_digest[0] ^= 1;
+    TEST_ASSERT(keystone_workflow_index_certify(ix, &changed) == KEYSTONE_WORKFLOW_CONFLICT);
+    changed.writer_epoch++;
+    TEST_ASSERT(keystone_workflow_index_certify(ix, &changed) == KEYSTONE_WORKFLOW_CONFLICT);
 
     keystone_workflow_event_t a = event(1, 1);
     TEST_ASSERT(keystone_workflow_index_ingest_batch(ix, 0, 1, &a, 1) == KEYSTONE_WORKFLOW_OK);
@@ -176,6 +181,11 @@ static void test_checkpoint_recovery(void) {
     TEST_ASSERT(keystone_workflow_index_unseal_certified(loaded, &cert, wrong_key) == KEYSTONE_WORKFLOW_CONFLICT);
     TEST_ASSERT(keystone_workflow_index_is_sealed(loaded));
     TEST_ASSERT(keystone_workflow_index_unseal_certified(loaded, &cert, key) == KEYSTONE_WORKFLOW_OK);
+    TEST_ASSERT(keystone_workflow_index_check_readiness(loaded, &cert, 1) == KEYSTONE_WORKFLOW_OK);
+    wrong = cert;
+    wrong.proof_digest[0] ^= 1;
+    wrong.writer_epoch++;
+    TEST_ASSERT(keystone_workflow_index_certify(loaded, &wrong) == KEYSTONE_WORKFLOW_CONFLICT);
     TEST_ASSERT(keystone_workflow_index_check_readiness(loaded, &cert, 1) == KEYSTONE_WORKFLOW_OK);
     keystone_workflow_index_destroy(loaded);
     keystone_workflow_index_destroy(ix);

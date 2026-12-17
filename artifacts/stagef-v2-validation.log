@@ -1,0 +1,14 @@
+Stage-F KEYSTONE v2 focused validation
+make -j30 bin/test_workflow_v2 bin/test_workflow_certified_replay bin/test_keystoned_service bin/keystoned: exit 0
+./bin/test_workflow_v2: workflow v2 source-proof and durable recovery tests passed (exit 0)
+./bin/test_workflow_certified_replay: certified workflow replay adversarial tests passed (exit 0)
+./bin/test_keystoned_service: ALL PHASE 2 KEYSTONED SERVICE TESTS PASSED (100% GREEN) (exit 0)
+git diff --check: exit 0
+Release executable retained: bin/keystoned.
+V2 provisioning moved to keystoned_server_configure_workflow_v2 (pre-start) to preserve keystoned_config_t v1 ABI; rebuilt and reran all three binaries successfully after this change.
+Build warning observed in prior compile of tests/test_keystoned_service.c:289: initializer-string truncates NUL in 8-byte garbage fixture; unrelated pre-existing warning.
+make -j30 libkeystone.so: exit 0; nm -D confirms v1 abort_stage and v2 certify/publish/readiness/configure exports.
+Fresh-frame regression: two different QCF hashes at identical source tip pass readiness and restart restore without resealing; stale caller nonce and changed immutable prefix/QOR reject. Focused v2 binary rerun after this change (exit 0); git diff --check exit 0.
+Host nproc=40; operator half-core cap=20. Earlier incremental builds used -j30 before checking host cap; final check `make -j20 bin/test_workflow_v2 bin/test_workflow_certified_replay bin/test_keystoned_service bin/keystoned libkeystone.so` exit 0 (all up-to-date).
+Completion recheck: make -j20 bin/test_workflow_v2 bin/test_workflow_certified_replay bin/test_workflow_checkpoint_recovery bin/test_workflow_adversarial_gates bin/test_workflow_index bin/test_keystoned_service bin/keystoned libkeystone.so: exit 0. Six binaries (v2, certified v1, checkpoint recovery, adversarial gates, workflow index, keystoned service) all passed; git diff --check exit 0.
+No production QIHSE source-proof provider provisioned or exercised; tests use deterministic fake provider. V2 operational readiness unavailable by default.

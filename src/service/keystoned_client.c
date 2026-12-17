@@ -519,6 +519,52 @@ int keystoned_client_workflow_readiness(
     return (int)response.status;
 }
 
+int keystoned_client_workflow_certify_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!certification) return -1;
+    return client_workflow_watermark_operation(
+        client, sec_ctx, KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_REQ,
+        KEYSTONED_MSG_WORKFLOW_CERTIFY_V2_RESP,
+        certification, sizeof(*certification), out_watermark);
+}
+
+int keystoned_client_workflow_publish_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* certification,
+    uint64_t* out_watermark
+) {
+    if (!certification) return -1;
+    return client_workflow_watermark_operation(
+        client, sec_ctx, KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_REQ,
+        KEYSTONED_MSG_WORKFLOW_PUBLISH_V2_RESP,
+        certification, sizeof(*certification), out_watermark);
+}
+
+int keystoned_client_workflow_readiness_v2(
+    keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
+    const keystone_workflow_certification_v2_t* expected,
+    uint64_t required_watermark
+) {
+    if (!client || !sec_ctx || !expected) return -1;
+    keystoned_workflow_readiness_v2_req_t request = {0};
+    request.expected = *expected;
+    request.required_watermark = required_watermark;
+    keystoned_msg_header_t response;
+    void* payload = NULL;
+    size_t payload_len = 0;
+    int rc = client_send_recv(client, KEYSTONED_MSG_WORKFLOW_READINESS_V2_REQ,
+                              sec_ctx, &request, sizeof(request),
+                              &response, &payload, &payload_len);
+    if (rc != 0) return -1;
+    free(payload);
+    if (response.msg_type != KEYSTONED_MSG_WORKFLOW_READINESS_V2_RESP ||
+        payload_len != 0) return -1;
+    return (int)response.status;
+}
+
 int keystoned_client_workflow_abort_stage(
     keystoned_client_t* client, const keystone_security_context_t* sec_ctx,
     uint64_t* out_watermark
